@@ -2350,7 +2350,11 @@ int PageMain(Shared& shared, int argc, char** argv) {
   Clock::time_point lastFrameEnd = Clock::now();
   double lastFrameMs = 0;  // what the last frame cost, to pace the ones that animations alone ask for
   bool collectedIdle = false;  // what the allocator had free was given back since the last frame
-  uint64_t trimmedHidden = 0;  // the last time the tab was not shown that what can be made again was let go of for (Shared::hiddenSerial)
+  uint64_t trimmedHidden = 0;
+  // The boxes of the page were let go of while it was not shown (solar::paint::ReleaseLayoutWithFrames): no frame is made while it stays so, and the one it is shown with is
+  // made at once. (The window draws the last frame it was given in the meantime.)
+  bool layoutReleased = false;
+  Clock::time_point shownAt;  // the last time the tab was not shown that what can be made again was let go of for (Shared::hiddenSerial)
   const bool timing = std::getenv("SOLAR_GUI_TIMES") != nullptr;
 
   // A link: the address it has, against the page's (the nearest one at or above `from`).
@@ -3187,10 +3191,25 @@ int PageMain(Shared& shared, int argc, char** argv) {
         trimmedHidden = shared.hiddenSerial.load();
         shared.Post({UiCommand::Kind::Trim});
         browser.TrimResources(0);
+        // (And the boxes, the lines and what was measured to make them: the largest part of a page of text or of a table, a third of a long article. They are made again from
+        // the document when the page is shown or a script asks, as for a page never laid out; what was scrolled where is kept. SOLAR_KEEP_HIDDEN_LAYOUT=1: they stay.)
+        static const bool keepLayout = std::getenv("SOLAR_KEEP_HIDDEN_LAYOUT") != nullptr;
+        if (!keepLayout && document && realm) {
+          size_t released = 0;
+          solar::html::RunInRealm(*realm, [&] { released = solar::layout::ReleaseLayoutWithFrames(document); });
+          if (released) layoutReleased = true;
+          if (std::getenv("SOLAR_GUI_TIMES")) std::fprintf(stderr, "page: not shown: its boxes were let go of (%zu KB)\n", released >> 10);
+        }
         isolate->CollectGarbage();
         mi_collect(true);
         if (std::getenv("SOLAR_GUI_TIMES")) std::fprintf(stderr, "page: not shown for %lld ms: what can be made again was let go of\n", static_cast<long long>(nowMs - shared.hiddenSinceMs.load()));
       }
+    }
+    // (Shown again: the frame is made now, before what the user does next is taken, so that a click finds the boxes it is on.)
+    if (layoutReleased && !shared.hidden.load()) {
+      layoutReleased = false;
+      dirty = true;
+      shownAt = Clock::now();
     }
     bool any = shared.WaitEvent(incoming, std::chrono::milliseconds(dirty ? 0 : 8));
     while (any) {
@@ -3927,6 +3946,14 @@ int PageMain(Shared& shared, int argc, char** argv) {
         e.motion.xrel = dx;
         e.motion.yrel = dy;
         shared.Inject(e);
+      } else if (step.rfind("h:", 0) == 0) {
+        // (h:1 the tab is put behind another, as the browser tells it; h:0 it is in front again. With SOLAR_HIDDEN_TRIM_MS, for what a page gives back.)
+        const bool hide = std::atoi(step.c_str() + 2) != 0;
+        if (hide && !shared.hidden.load()) {
+          shared.hiddenSinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+          ++shared.hiddenSerial;
+        }
+        shared.hidden = hide;
       } else if (step.rfind("f:", 0) == 0) {
         // (f:: the window takes the pointer back from the page that has it locked, as it does when the focus goes or another tab is in front.)
         e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
@@ -4120,7 +4147,7 @@ int PageMain(Shared& shared, int argc, char** argv) {
       shared.browserLink->SendRaw(static_cast<uint8_t>(solar::gui::wire::ToBrowser::Printed), out.bytes());
       dirty = true;
     }
-    if (!dirty) continue;
+    if (!dirty || (layoutReleased && shared.hidden.load())) continue;
     dirty = false;
 
     const auto t0 = Clock::now();
@@ -4141,6 +4168,10 @@ int PageMain(Shared& shared, int argc, char** argv) {
     const size_t itemCount = list->items.size();
     shared.PostFrame(std::move(frame));
     lastFrameEnd = Clock::now();
+    if (shownAt != Clock::time_point{}) {
+      if (std::getenv("SOLAR_GUI_TIMES")) std::fprintf(stderr, "page: shown again: its frame made in %.1f ms\n", std::chrono::duration<double, std::milli>(lastFrameEnd - shownAt).count());
+      shownAt = {};
+    }
     collectedIdle = false;
     lastFrameMs = std::chrono::duration<double, std::milli>(lastFrameEnd - t0).count();
     // SOLAR_GUI_SHOT=file.png: the frame is written to a file by the window, and the program ends (for looking at what it paints without a screen).

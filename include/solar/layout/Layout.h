@@ -105,6 +105,13 @@ void ScrollRange(Tree& tree, dom::Element* element, double& maxX, double& maxY);
 // While the budget is more than 0, a tree is made of the first `elements` elements of the document only (a first look at a page that is still coming: the part
 // above the fold is shown before the rest is laid out). Such a tree is made again when it is asked for with no budget.
 void SetPreviewBudget(long elements);
+
+// The boxes of the document are let go of (a page that has not been shown for a while): they are made again when they are next asked for, as they are for a page
+// that was never laid out. What the document, its scripts and its user did is in the document and stays: what was scrolled where is kept for the tree made next.
+// The bytes the tree held, about (0 when there was none).
+size_t ReleaseLayout(dom::Document* document);
+// The same for the documents of its frames too.
+size_t ReleaseLayoutWithFrames(dom::Document* document, int depth = 0);
 extern long g_previewBudget;  // (what it was set to)
 
 // Text for looking at layout by eye or in a test.

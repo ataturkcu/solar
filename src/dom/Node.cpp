@@ -661,6 +661,7 @@ void DisposeDocument(Document* document) {
     }
   }
   document->layoutTree.reset();
+  document->releasedLayout.reset();
   document->damage.reset();
   document->focusedElement = document->hoverElement = document->pressedElement = document->currentScript = nullptr;
   MarkPending(document, kPendingDocumentState);

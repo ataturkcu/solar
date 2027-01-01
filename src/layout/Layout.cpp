@@ -31,6 +31,39 @@ namespace solar::layout {
 long g_previewBudget = 0;
 void SetPreviewBudget(long elements) { g_previewBudget = elements; }
 
+size_t ReleaseLayout(dom::Document* document) {
+  if (!document || !document->layoutTree || !document->layoutTree->root) return 0;
+  size_t boxes = 0;
+  for (const auto& [node, list] : document->layoutTree->boxesOf) boxes += list.size();
+  auto kept = std::make_shared<Tree>();
+  kept->scroll = std::move(document->layoutTree->scroll);
+  // (One let go of before and not made again since: what it kept is kept with this one's.)
+  if (document->releasedLayout) for (const auto& entry : document->releasedLayout->scroll) kept->scroll.emplace(entry);
+  document->releasedLayout = std::move(kept);
+  document->layoutTree.reset();
+  return boxes * sizeof(Box);
+}
+
+size_t ReleaseLayoutWithFrames(dom::Document* document, int depth) {
+  if (!document || !document->layoutTree || !document->layoutTree->root) return 0;
+  size_t bytes = 0;
+  if (depth < 4) {
+    std::vector<dom::Document*> frames;
+    std::vector<const Box*> stack = {document->layoutTree->root.get()};
+    while (!stack.empty()) {
+      const Box* box = stack.back();
+      stack.pop_back();
+      if (box->replaced && box->kind == Box::Kind::Block) {
+        dom::Element* element = box->element();
+        if (element && element->IsHtml("iframe") && element->X().contentDocument && element->X().contentDocument->frameElement == element) frames.push_back(element->X().contentDocument);
+      }
+      for (const auto& child : box->children) if (child->FeaturesBelow() & Box::kIframe) stack.push_back(child.get());
+    }
+    for (dom::Document* inner : frames) bytes += ReleaseLayoutWithFrames(inner, depth + 1);
+  }
+  return bytes + ReleaseLayout(document);
+}
+
 
 namespace {
 
@@ -584,6 +617,8 @@ Tree* UpdateLayout(Quanta::Context& ctx, dom::Document* document) {
     // (What the scroll position was is kept for the new tree, as the relevance of boxes is worked out from it.)
     if (document->layoutTree) {
       for (const auto& entry : document->layoutTree->scroll) tree->scroll.emplace(entry);
+    } else if (document->releasedLayout) {
+      for (const auto& entry : document->releasedLayout->scroll) tree->scroll.emplace(entry);
     }
     const bool visibility = document->contentVisibilityAutoSeen && UpdateContentVisibility(*tree, document, eventsPending);
     if (!containers && !visibility) break;
@@ -607,11 +642,13 @@ Tree* UpdateLayout(Quanta::Context& ctx, dom::Document* document) {
     }
   }
   tree->builtFor = versionAtStart;
-  if (document->layoutTree) {
-    for (const auto& entry : document->layoutTree->scroll) {
+  if (const Tree* before = document->layoutTree ? document->layoutTree.get() : document->releasedLayout.get()) {
+    for (const auto& entry : before->scroll) {
       if (entry.first == document || tree->boxesOf.count(entry.first)) tree->scroll[entry.first] = entry.second;
     }
   }
+  // (A tree made after one was let go of: what that one kept is in this one now. A truncated tree is made again before the page is anything else, so it is kept for that one.)
+  if (!tree->truncated) document->releasedLayout.reset();
   ApplySticky(*tree);
   if (tree->firstLayout && tree->root) DropMemos(*tree->root);
   document->layoutTree = tree;

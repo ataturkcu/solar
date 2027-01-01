@@ -640,6 +640,8 @@ struct Document : Node {
   std::shared_ptr<DamageTracker> damage;
   // The boxes the document comes to, once something has asked for them.
   std::shared_ptr<layout::Tree> layoutTree;
+  // The tree was let go of while the page was not shown (layout::ReleaseLayout): what was scrolled where is kept in this one, which holds nothing else, for the next.
+  std::shared_ptr<layout::Tree> releasedLayout;
   // The script element that is running, for document.currentScript.
   Element* currentScript = nullptr;
   bool focusByKeyboard = false;  // the last thing that moved the focus was a key (a focus ring is drawn for it on any element)
