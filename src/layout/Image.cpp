@@ -190,8 +190,10 @@ std::unordered_map<std::string, std::shared_ptr<const std::string>>& ImageBytesC
   static std::unordered_map<std::string, std::shared_ptr<const std::string>> cache;
   return cache;
 }
-std::unordered_map<std::string, std::array<double, 3>>& ImageMetricsCache() {
-  static std::unordered_map<std::string, std::array<double, 3>> cache;
+// (The sizes and ratio, and whether they were read: a picture that says none of them, an SVG without width, height or view box, was read and is 300 by 150 where it is
+// laid out; the answer kept for it was taken for a broken one the second time it was asked, and a box made again for it was nothing.)
+std::unordered_map<std::string, std::array<double, 4>>& ImageMetricsCache() {
+  static std::unordered_map<std::string, std::array<double, 4>> cache;
   return cache;
 }
 }  // namespace
@@ -263,11 +265,11 @@ bool ImageMetricsOf(const std::string& address, const std::string& base, double&
     w = found->second[0];
     h = found->second[1];
     ratio = found->second[2];
-    return w >= 0 || ratio > 0;
+    return found->second[3] != 0;
   }
-  if (!bytes) { cache[absolute] = {-1, -1, 0}; return false; }
+  if (!bytes) { cache[absolute] = {-1, -1, 0, 0}; return false; }
   const bool ok = ReadImageMetrics(*bytes, w, h, ratio);
-  cache[absolute] = {w, h, ratio};
+  cache[absolute] = {w, h, ratio, ok ? 1.0 : 0.0};
   return ok;
 }
 

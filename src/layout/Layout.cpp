@@ -37,6 +37,9 @@ size_t ReleaseLayout(dom::Document* document) {
   for (const auto& [node, list] : document->layoutTree->boxesOf) boxes += list.size();
   auto kept = std::make_shared<Tree>();
   kept->scroll = std::move(document->layoutTree->scroll);
+  // (And the room the scrollbars of the viewport took: the layout made again begins with it, as it would have from the tree let go of.)
+  kept->extraWidth = document->layoutTree->extraWidth;
+  kept->extraHeight = document->layoutTree->extraHeight;
   // (One let go of before and not made again since: what it kept is kept with this one's.)
   if (document->releasedLayout) for (const auto& entry : document->releasedLayout->scroll) kept->scroll.emplace(entry);
   document->releasedLayout = std::move(kept);
@@ -426,12 +429,16 @@ Tree* UpdateLayout(Quanta::Context& ctx, dom::Document* document) {
     };
     walk(walk, *previous->root);
   }
+  // A layout made again for a tree that was let go of (ReleaseLayout) begins where that tree had ended: the boxes that scroll have the scrollbars they had there. A
+  // box that is sized by its contents counts the scrollbars in them that it knows of, and a tree made from nothing knew of none: an inline block around a box that
+  // scrolls came back 15 px narrower than it was.
+  const bool fromReleased = !(previous && previous->root) && document->releasedLayout && !std::getenv("SOLAR_NO_RELEASED_SCROLLBARS");
   bool passReuseOff = false;  // (while an animation of sizes runs, every style is made again after a pass)
   std::shared_ptr<Tree> passBefore;  // the tree of the pass before in this layout: the boxes of what did not change in the styles after it are kept
   for (int pass = 0; pass < 5; ++pass) {
     passBefore = tree;
     tree = std::make_shared<Tree>();
-    tree->keepScrollbars = pass > 0;
+    tree->keepScrollbars = pass > 0 || fromReleased;
     double barWidth = 0, barHeight = 0;
     css::ViewportAuto autos;
     const auto v0 = std::chrono::steady_clock::now();
@@ -442,15 +449,16 @@ Tree* UpdateLayout(Quanta::Context& ctx, dom::Document* document) {
     // has to be done again with it was a second layout of every change of a page that is long.)
     double extraWidth = 0, extraHeight = 0;
     bool seeded = false;
-    if (pass == 0 && previous && autos.thickness > 0 && (previous->extraWidth > 0 || previous->extraHeight > 0) && !std::getenv("SOLAR_NO_SEED_SCROLLBARS")) {
-      extraWidth = autos.y && barWidth == 0 ? previous->extraWidth : 0;
-      extraHeight = autos.x && barHeight == 0 ? previous->extraHeight : 0;
+    const Tree* const seedFrom = previous ? previous.get() : document->releasedLayout.get();
+    if (pass == 0 && seedFrom && autos.thickness > 0 && (seedFrom->extraWidth > 0 || seedFrom->extraHeight > 0) && !std::getenv("SOLAR_NO_SEED_SCROLLBARS")) {
+      extraWidth = autos.y && barWidth == 0 ? seedFrom->extraWidth : 0;
+      extraHeight = autos.x && barHeight == 0 ? seedFrom->extraHeight : 0;
       seeded = extraWidth > 0 || extraHeight > 0;
     }
     // The first layout of a page has no last time to go by. A page of thousands of elements is longer than the window nearly always, so it is begun with the
     // vertical scrollbar: a long page was laid out twice from nothing (the second time with the scrollbar), which was a third of its first layout. A guess that is
     // wrong is what every long page cost before (the layout is made again without it).
-    if (pass == 0 && !seeded && !(previous && previous->root) && autos.y && barWidth == 0 && autos.thickness > 0 && ManyElements(document) && !std::getenv("SOLAR_NO_SEED_SCROLLBARS")) {
+    if (pass == 0 && !seeded && !(previous && previous->root) && !document->releasedLayout && autos.y && barWidth == 0 && autos.thickness > 0 && ManyElements(document) && !std::getenv("SOLAR_NO_SEED_SCROLLBARS")) {
       extraWidth = autos.thickness;
       seeded = true;
     }
