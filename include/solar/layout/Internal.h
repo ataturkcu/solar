@@ -80,6 +80,8 @@ void LayoutBlockFlow(LayoutContext& lc, Box& box, double contentWidth, size_t fi
 void LayoutMulticol(LayoutContext& lc, Box& container, double contentWidth, double heightBasis, double& contentHeight);
 // The intrinsic widths of the box's contents.
 void ComputeContentSizes(LayoutContext& lc, Box& box);
+// Inline.cpp: what the text under the box asks of the fonts, found on the page's thread before the box is laid out on another.
+void PrewarmFonts(LayoutContext& lc, Box& box);
 
 // Places a float (a block laid out shrink-to-fit) as high and as far to its side as the floats before it and `minY` allow, in a containing block whose
 // content box is [cbLeft, cbLeft + cbWidth] wide in the context. Returns its margin box.

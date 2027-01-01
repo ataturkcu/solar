@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <algorithm>
 #include <cmath>
@@ -131,7 +132,7 @@ struct Face::Impl {
     uint16_t id, cluster;
     int16_t advance, xOffset, yOffset;
   };
-  std::mutex shapedMutex;
+  std::shared_mutex shapedMutex;  // (read by many threads at once: the layout lays out boxes on more than one)
   std::unordered_map<std::string, std::vector<Packed>> shaped;
   size_t shapedBytes = 0;
   // Where a text may be shaped a word at a time (see Face::Shape): which of the characters below U+0250 a lookup that has the space in it applies to (bit set),
@@ -466,7 +467,7 @@ std::vector<Glyph> Face::Shape(std::string_view text, const ShapeOptions& option
   size_t from = 0;
   // (The parts are found in the face's table of words under one lock; a part that is not there is shaped, and put there.)
   static const bool noCache = std::getenv("SOLAR_NO_SHAPE_CACHE") != nullptr;
-  std::unique_lock<std::mutex> lock(impl_->shapedMutex);
+  std::shared_lock<std::shared_mutex> lock(impl_->shapedMutex);
   Impl::Words& words = impl_->wordCache;
   uint32_t prefix = 0;
   {
@@ -477,9 +478,19 @@ std::vector<Glyph> Face::Shape(std::string_view text, const ShapeOptions& option
     key.append(reinterpret_cast<const char*>(&part.letterSpacing), sizeof part.letterSpacing);
     key.append(part.script).push_back('\0');
     key.append(part.language);
-    const auto known = std::find(words.prefixes.begin(), words.prefixes.end(), key);
-    prefix = static_cast<uint32_t>(known - words.prefixes.begin());
-    if (known == words.prefixes.end()) words.prefixes.push_back(key);
+    auto known = std::find(words.prefixes.begin(), words.prefixes.end(), key);
+    if (known == words.prefixes.end()) {
+      lock.unlock();
+      {
+        std::unique_lock<std::shared_mutex> writing(impl_->shapedMutex);
+        known = std::find(words.prefixes.begin(), words.prefixes.end(), key);
+        if (known == words.prefixes.end()) words.prefixes.push_back(key);
+        prefix = static_cast<uint32_t>(std::find(words.prefixes.begin(), words.prefixes.end(), key) - words.prefixes.begin());
+      }
+      lock.lock();
+    } else {
+      prefix = static_cast<uint32_t>(known - words.prefixes.begin());
+    }
   }
   const double upem = impl_->upem;
   std::vector<UnitGlyph> units;
@@ -505,10 +516,10 @@ std::vector<Glyph> Face::Shape(std::string_view text, const ShapeOptions& option
         return;
       }
     }
-    // (Shaped without the lock: HarfBuzz's font is safe to share, the table is not.)
+    // (Shaped without the lock: HarfBuzz's font is safe to share, the table is not. It is put in the table under the lock alone.)
     lock.unlock();
     ShapeUnits(piece, part, units);
-    lock.lock();
+    std::unique_lock<std::shared_mutex> writing(impl_->shapedMutex);
     const auto fits16 = [](int32_t v) { return v >= INT16_MIN && v <= INT16_MAX; };
     bool fits = !noCache;
     for (const UnitGlyph& u : units) fits = fits && u.id <= UINT16_MAX && u.cluster <= UINT16_MAX && fits16(u.advance) && fits16(u.xOffset) && fits16(u.yOffset);
@@ -541,6 +552,8 @@ std::vector<Glyph> Face::Shape(std::string_view text, const ShapeOptions& option
         words.glyphs.push_back({static_cast<uint16_t>(u.id), static_cast<uint16_t>(u.cluster), static_cast<int16_t>(u.advance), static_cast<int16_t>(u.xOffset), static_cast<int16_t>(u.yOffset)});
       }
     }
+    writing.unlock();
+    lock.lock();
     for (Glyph g : FromUnits(units, part)) {
       g.cluster += static_cast<uint32_t>(from);
       out.push_back(g);
@@ -590,7 +603,7 @@ std::vector<Glyph> Face::ShapeWhole(std::string_view text, const ShapeOptions& o
     key.append(options.script).push_back('\0');
     key.append(options.language).push_back('\0');
     key.append(text);
-    std::lock_guard<std::mutex> lock(impl_->shapedMutex);
+    std::shared_lock<std::shared_mutex> lock(impl_->shapedMutex);
     const auto found = impl_->shaped.find(key);
     if (found != impl_->shaped.end()) {
       const double upem = impl_->upem;
@@ -625,7 +638,7 @@ std::vector<Glyph> Face::ShapeWhole(std::string_view text, const ShapeOptions& o
     if (fits) {
       constexpr size_t kBudget = 12u << 20;  // bytes of keys and glyphs, for each face
       const size_t bytes = key.size() + packed.size() * sizeof(Impl::Packed) + 64;
-      std::lock_guard<std::mutex> lock(impl_->shapedMutex);
+      std::unique_lock<std::shared_mutex> lock(impl_->shapedMutex);
       if (impl_->shapedBytes + bytes > kBudget) {
         impl_->shaped.clear();
         impl_->shapedBytes = 0;

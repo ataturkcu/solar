@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 #include "solar/layout/Internal.h"
+#include "Parallel.h"
 #include "solar/css/Fonts.h"
 #include "solar/css/Tokenizer.h"
 #include "solar/text/Unicode.h"
@@ -130,16 +132,26 @@ FontCache& Cache() {
   return cache;
 }
 
+// (While boxes are laid out on more than one thread, the cache is only read: what it does not have yet stops that box's layout there, since finding a font may let
+// script run, which only the page's thread may do. The box is laid out again on it. See LayoutParallelNow. The set asked for last is then each thread's own.)
+uint64_t g_fontCacheClears = 0;
+thread_local const FontKey* t_lastKey = nullptr;
+thread_local const std::shared_ptr<FontSet>* t_lastSet = nullptr;
+thread_local uint64_t t_lastClears = 0;
+
 // (The set is held in the cache until the fonts of the document change, which a font fetched for a character can do: a caller that asks for a face for a
 // character holds the set with a copy.)
 const std::shared_ptr<FontSet>& FontsOf(LayoutContext& lc, const BoxStyle& style) {
   FontCache& cache = Cache();
+  const bool shared = LayoutParallelNow();
   dom::Document* document = lc.tree.root ? static_cast<dom::Document*>(lc.tree.root->node) : nullptr;
   const uint64_t version = dom::DocumentVersion();
   if (cache.document != document || cache.version != version || cache.arrivals != solar::css::FontArrivals()) {
+    if (shared) throw ParallelMiss{};
     cache.arrivals = solar::css::FontArrivals();
     const uint64_t stamp = document ? solar::css::DocumentFontsStamp(document) : 0;
     if (cache.document != document || cache.stamp != stamp) {
+      ++g_fontCacheClears;
       cache.sets.clear();
       cache.lastKey = nullptr;
       cache.lastSet = nullptr;
@@ -147,6 +159,19 @@ const std::shared_ptr<FontSet>& FontsOf(LayoutContext& lc, const BoxStyle& style
     cache.document = document;
     cache.version = version;
     cache.stamp = stamp;
+  }
+  if (shared) {
+    if (const FontKey* last = t_lastClears == g_fontCacheClears ? t_lastKey : nullptr; last && last->weight == style.fontWeight && last->italic == style.italic &&
+        last->stretch == static_cast<int>(style.fontStretch) && last->family == style.fontFamily) {
+      return *t_lastSet;
+    }
+    const FontKey key{style.fontFamily, style.fontWeight, style.italic, static_cast<int>(style.fontStretch)};
+    const auto found = cache.sets.find(key);
+    if (found == cache.sets.end()) throw ParallelMiss{};
+    t_lastKey = &found->first;
+    t_lastSet = &found->second;
+    t_lastClears = g_fontCacheClears;
+    return found->second;
   }
   if (const FontKey* last = cache.lastKey; last && last->weight == style.fontWeight && last->italic == style.italic && last->stretch == static_cast<int>(style.fontStretch) &&
       last->family == style.fontFamily) {
@@ -174,10 +199,12 @@ const std::shared_ptr<FontSet>& FontsOf(LayoutContext& lc, const BoxStyle& style
 // which may ask for fonts again.)
 const std::shared_ptr<font::Face>& FaceFor(FontSet& set, dom::Document* document, char32_t codePoint) {
   if (codePoint < 128 && set.ascii[codePoint]) return *set.ascii[codePoint];
+  const bool shared = LayoutParallelNow();
   if (const auto known = set.characters.find(codePoint); known != set.characters.end()) {
-    if (codePoint < 128) set.ascii[codePoint] = &known->second;
+    if (codePoint < 128 && !shared) set.ascii[codePoint] = &known->second;
     return known->second;
   }
+  if (shared) throw ParallelMiss{};
   const solar::css::LayoutFontLoads unwaited;
   std::shared_ptr<font::Face> face = solar::css::FaceForCharacter(document, set.request, codePoint);
   if (!face) {
@@ -191,6 +218,32 @@ const std::shared_ptr<font::Face>& FaceFor(FontSet& set, dom::Document* document
   if (codePoint < 128) set.ascii[codePoint] = &placed->second;
   return placed->second;
 }
+
+}  // namespace
+
+// What the text under the box asks of the fonts, found before it is laid out on other threads (see FontsOf).
+void PrewarmFonts(LayoutContext& lc, Box& box) {
+  if (box.kind == Box::Kind::Text && box.style) {
+    const std::shared_ptr<FontSet> held = FontsOf(lc, *box.style);
+    dom::Document* document = lc.tree.root ? static_cast<dom::Document*>(lc.tree.root->node) : nullptr;
+    // (The text as it is processed, where it has been: its characters as they are otherwise, which white space and text-transform seldom change.)
+    const std::string& text = !box.processed.empty() ? static_cast<const std::string&>(box.processed) : static_cast<const std::string&>(box.text);
+    for (size_t i = 0; i < text.size();) {
+      if (const unsigned char b = static_cast<unsigned char>(text[i]); b >= 0x20 && b < 0x7F) {
+        if (!held->ascii[b]) FaceFor(*held, document, b);
+        ++i;
+        continue;
+      }
+      const char32_t cp = DecodeAt(text, i);
+      if (!((IsCombining(cp) || cp == '\n') && !held->faces.empty())) FaceFor(*held, document, cp);
+    }
+  } else if (box.style) {
+    FontsOf(lc, *box.style);
+  }
+  for (auto& child : box.children) PrewarmFonts(lc, *child);
+}
+
+namespace {
 
 // The metrics of the primary font at the style's size, with ascent and descent rounded as the engines that sized the tests do.
 Metrics MetricsFor(const font::Face* face, double size) {
@@ -618,15 +671,23 @@ struct Collector {
 
   void Shape(TextData& data) {
     Box& box = *data.box;
-    const std::shared_ptr<FontSet> held = FontsOf(lc, *box.style);
+    // (Held with a count of its own where a font fetched for a character may let script run, which may let the cache go. Where boxes are laid out on more than
+    // one thread no script runs, and the count, which every thread would change, is not taken: see LayoutParallelNow.)
+    const std::shared_ptr<FontSet>& found = FontsOf(lc, *box.style);
+    std::shared_ptr<FontSet> owned;
+    if (!LayoutParallelNow()) owned = found;
+    const std::shared_ptr<FontSet>& held = owned ? owned : found;
     const FontSet& set = *held;
     const std::string& text = box.processed;
     dom::Document* document = lc.tree.root ? static_cast<dom::Document*>(lc.tree.root->node) : nullptr;
     // Split into runs by the face that has the character.
     size_t runBegin = 0;
-    std::shared_ptr<font::Face> runFace;
+    // (The face of the run, as the set holds it: counted only in the run it goes to.)
+    static const std::shared_ptr<font::Face> noFace;
+    const std::shared_ptr<font::Face>* runFacePtr = &noFace;
     bool runRtl = false;
     const auto flush = [&](size_t end) {
+      const std::shared_ptr<font::Face>& runFace = *runFacePtr;
       if (end <= runBegin || !runFace) return;
       font::ShapeOptions options;
       options.kerning = true;
@@ -647,10 +708,10 @@ struct Collector {
       // (A printable ASCII character with its face known, in left to right text: what is below comes to that face, and the run goes on while it is the same.)
       if (const unsigned char b = static_cast<unsigned char>(text[i]); b >= 0x20 && b < 0x7F && set.ascii[b] && !levels) {
         const std::shared_ptr<font::Face>* face = set.ascii[b];
-        if (*face != runFace || runRtl) {
+        if (*face != *runFacePtr || runRtl) {
           flush(start);
           runBegin = start;
-          runFace = *face;
+          runFacePtr = face;
           runRtl = false;
         }
         ++i;
@@ -661,12 +722,12 @@ struct Collector {
       // (By reference: a face for each character was a count up and down of it.)
       const std::shared_ptr<font::Face>* face = (IsCombining(cp) || cp == '\n') && !set.faces.empty() ? &set.faces[0] : &FaceFor(*held, document, cp);
       // Combining marks and joiners stay with the face of the character before them.
-      if (IsCombining(cp) && runFace) face = &runFace;
+      if (IsCombining(cp) && *runFacePtr) face = runFacePtr;
       const bool rtl = !data.levels.empty() && start < data.levels.size() && (data.levels[start] & 1);
-      if (*face != runFace || (runFace && rtl != runRtl)) {
+      if (*face != *runFacePtr || (*runFacePtr && rtl != runRtl)) {
         flush(start);
         runBegin = start;
-        runFace = *face;
+        runFacePtr = face;
         runRtl = rtl;
       }
     }

@@ -14,6 +14,7 @@
 #include <cmath>
 
 #include "solar/layout/Internal.h"
+#include "Parallel.h"
 
 namespace solar::layout {
 namespace {
@@ -951,7 +952,11 @@ void LayoutBlockLevel(LayoutContext& lc, Box& box, double cbWidth, double cbHeig
     if (hit != box.memoDesc && SameWayForContents(box, box.Memo(hit), box.Memo(box.memoDesc))) {
       box.memoInconsistent = false;
     } else if (hit != box.memoDesc) {
-      if (!box.memoInconsistent) lc.tree.memoInconsistent.push_back(&box);
+      if (!box.memoInconsistent) {
+        std::unique_lock<std::mutex> parallel(TreeListsLock(), std::defer_lock);
+        if (LayoutParallelNow()) parallel.lock();
+        lc.tree.memoInconsistent.push_back(&box);
+      }
       box.memoInconsistent = true;
     } else {
       box.memoInconsistent = false;

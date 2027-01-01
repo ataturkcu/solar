@@ -8,9 +8,14 @@
 // vertical alignment of cells and collapsing borders.
 #include <algorithm>
 #include <cmath>
+#include <atomic>
+#include <mutex>
+#include <cstdlib>
 #include <functional>
 
 #include "solar/layout/Internal.h"
+#include "solar/css/Selectors.h"
+#include "Parallel.h"
 
 namespace solar::layout {
 
@@ -20,6 +25,41 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 bool Known(double v) { return !std::isnan(v); }
+
+// What a helper thread had found of the box and all under it when it stopped (ParallelMiss): the sizes of their contents and their kept layouts are let go of,
+// for the page's thread to find them again.
+void Forget(Box& box) {
+  box.minContent = box.maxContent = -1;
+  box.InvalidateMemos();
+  for (auto& child : box.children) Forget(*child);
+}
+
+// Whether the box and all under it are of the kinds a helper thread lays out: blocks, inline boxes and text in the flow, nothing replaced, positioned, floated,
+// scrolled or vertical, no ::first-line. (Their layout reads nothing outside them but the fonts, and writes nothing outside them.)
+bool ForHelpers(const Box& box, bool root) {
+  if (box.replaced || box.outsideMarker || box.formControl || !box.style) return false;
+  const BoxStyle& s = *box.style;
+  if ((s.position != Position::Static && s.position != Position::Relative) || s.floating != Float::None) return false;
+  const auto unscrolled = [](Overflow o) { return o == Overflow::Visible || o == Overflow::Hidden || o == Overflow::Clip; };
+  if (!unscrolled(s.overflowX) || !unscrolled(s.overflowY) || s.writingMode != WritingMode::HorizontalTb) return false;
+  if (box.rare && (box.rare->firstLineStyle || !box.rare->firstLineEdits.empty() || box.rare->rubyRole)) return false;
+  switch (box.kind) {
+    case Box::Kind::Block:
+      if (root ? s.display != Display::TableCell
+               : !(s.display == Display::Block || s.display == Display::FlowRoot || s.display == Display::Flex || s.display == Display::InlineBlock ||
+                   s.display == Display::InlineFlex || s.display == Display::InlineFlowRoot))
+        return false;
+      break;
+    case Box::Kind::Inline:
+      if (s.display != Display::Inline) return false;
+      break;
+    case Box::Kind::Text:
+    case Box::Kind::LineBreak:
+      break;
+  }
+  for (const auto& child : box.children) if (!ForHelpers(*child, false)) return false;
+  return true;
+}
 
 double ResolveSize(const Length& l, double basis) {
   switch (l.kind) {
@@ -240,6 +280,37 @@ void TableContentSizes(LayoutContext& lc, Box& table, double& minContent, double
     const BoxStyle& s = *b.style;
     b.border = {s.border[0], s.border[1], s.border[2], s.border[3]};
     b.padding = {std::max(0.0, s.padding[0].Resolve(0)), std::max(0.0, s.padding[1].Resolve(0)), std::max(0.0, s.padding[2].Resolve(0)), std::max(0.0, s.padding[3].Resolve(0))};
+  }
+  // (SOLAR_PARALLEL_SIZES=1: the sizes of the cells that are only text and blocks are found on the helper threads too, as their layout is in LayoutTable.
+  // Not by default: found for the first time, the text of each is shaped and broken into lines for the first time, and four threads took longer than one.)
+  static const bool parallelSizes = std::getenv("SOLAR_PARALLEL_SIZES") != nullptr;
+  if (parallelSizes && LayoutHelpers() > 0 && model.cells.size() >= 64 && !css::g_firstLetterSeen && !css::g_firstLineSeen && !LayoutParallelNow()) {
+    std::vector<size_t> helped;
+    for (size_t i = 0; i < model.cells.size(); ++i) {
+      Box& b = *model.cells[i].box;
+      if (b.minContent >= 0 && b.maxContent >= 0) continue;
+      if ((b.FeaturesBelow() & (Box::kScroller | Box::kIframe | Box::kSticky | Box::kOutOfFlow | Box::kVertical)) || !ForHelpers(b, true)) continue;
+      helped.push_back(i);
+    }
+    if (helped.size() >= 64) {
+      for (size_t i : helped) PrewarmFonts(lc, *model.cells[i].box);
+      ParallelFor(helped.size(), 32, [&](size_t begin, size_t end) {
+        LayoutContext own = lc;
+        for (size_t k = begin; k < end; ++k) {
+          Box& b = *model.cells[helped[k]].box;
+          try {
+            ComputeContentSizes(own, b);
+          } catch (const ParallelMiss&) {
+            Forget(b);
+          }
+        }
+        ClearPreparedText();
+      });
+    }
+  }
+  for (Cell& cell : model.cells) {
+    Box& b = *cell.box;
+    const BoxStyle& s = *b.style;
     ComputeContentSizes(lc, b);
     const double extras = PaddingBorderH(b);
     cell.minWidth = b.minContent + extras;
@@ -470,20 +541,69 @@ void LayoutTable(LayoutContext& lc, Box& table, double contentWidth, double heig
     colX[cols] = x;
   }
   const double gridWidth = cols ? colX[cols] : hs * 2;
-  for (Cell& cell : model.cells) {
-    Box& b = *cell.box;
+  const auto widthOf = [&](const Cell& cell) {
     double w = hs * (cell.colSpan - 1);
     for (int i = 0; i < cell.colSpan && cell.colIndex + i < cols; ++i) w += model.columns[cell.colIndex + i].width;
-    lc.forceWidth = std::max(0.0, w - PaddingBorderH(b));
-    lc.cbX = 0;
-    lc.boxY = 0;
-    const double specifiedHeight = ResolveSize(b.style->height, heightBasis);
-    lc.forceHeight = kNaN;
-    // (A cell is given back as it was laid out only with the borders and paddings it is given now: what the table gives it is not in what it is asked with.)
+    return w;
+  };
+  // (A cell is given back as it was laid out only with the borders and paddings it is given now: what the table gives it is not in what it is asked with.)
+  const auto checkMemos = [](Box& b) {
     for (int j = 0; j < Box::kMemoSlots; ++j) {
       const LayoutMemo* memo = b.MemoAt(j);
       if (memo && memo->valid && !(SameEdgesExactly(memo->border, b.border) && SameEdgesExactly(memo->padding, b.padding))) b.InvalidateMemos();
     }
+  };
+  // The cells that are only text and blocks are laid out on the helper threads as well as this one, each with a layout context of its own: a table of a few
+  // thousand lines of code is a few thousand of them. Those that stop there (a font not found yet) are laid out here with the others, after.
+  std::vector<char> laidOut(model.cells.size(), 0);
+  static const bool serialCells = std::getenv("SOLAR_SERIAL_CELLS") != nullptr;
+  if (!serialCells && LayoutHelpers() > 0 && model.cells.size() >= 64 && !css::g_firstLetterSeen && !css::g_firstLineSeen && !LayoutParallelNow()) {
+    std::vector<size_t> helped;
+    for (size_t i = 0; i < model.cells.size(); ++i) {
+      Box& b = *model.cells[i].box;
+      if ((b.FeaturesBelow() & (Box::kScroller | Box::kIframe | Box::kSticky | Box::kOutOfFlow | Box::kVertical)) || !ForHelpers(b, true)) continue;
+      helped.push_back(i);
+    }
+    if (helped.size() >= 64) {
+      for (size_t i : helped) {
+        checkMemos(*model.cells[i].box);
+        PrewarmFonts(lc, *model.cells[i].box);
+      }
+      std::atomic<uint64_t> floatEvents{0};
+      ParallelFor(helped.size(), 32, [&](size_t begin, size_t end) {
+        LayoutContext own = lc;
+        for (size_t k = begin; k < end; ++k) {
+          const size_t i = helped[k];
+          Cell& cell = model.cells[i];
+          Box& b = *cell.box;
+          own.forceWidth = std::max(0.0, widthOf(cell) - PaddingBorderH(b));
+          own.forceHeight = kNaN;
+          own.cbX = 0;
+          own.boxY = 0;
+          try {
+            LayoutBlockLevel(own, b, contentWidth, kNaN, true);
+            if (!(b.hitSerial == static_cast<uint32_t>(lc.tree.serial) && b.memoInconsistent)) laidOut[i] = 1;
+          } catch (const ParallelMiss&) {
+            Forget(b);
+          }
+        }
+        floatEvents.fetch_add(own.floatEvents - lc.floatEvents);
+        ClearPreparedText();  // (what this thread kept of inline contents is for the boxes it laid out: let go of, for none to find it later)
+      });
+      lc.floatEvents += floatEvents.load();
+    }
+  }
+  for (size_t index = 0; index < model.cells.size(); ++index) {
+    Cell& cell = model.cells[index];
+    Box& b = *cell.box;
+    const double w = widthOf(cell);
+    const double specifiedHeight = ResolveSize(b.style->height, heightBasis);
+    if (!laidOut[index]) {
+    lc.forceWidth = std::max(0.0, w - PaddingBorderH(b));
+    lc.cbX = 0;
+    lc.boxY = 0;
+    lc.forceHeight = kNaN;
+    checkMemos(b);
     LayoutBlockLevel(lc, b, contentWidth, kNaN, true);
     if (b.hitSerial == static_cast<uint32_t>(lc.tree.serial) && b.memoInconsistent) {
       // (Given back as another way than the one what it holds is in: what it holds may be where the table moved it, for another way. It is laid out anew.)
@@ -495,6 +615,7 @@ void LayoutTable(LayoutContext& lc, Box& table, double contentWidth, double heig
       lc.cbX = 0;
       lc.boxY = 0;
       LayoutBlockLevel(lc, b, contentWidth, kNaN, true);
+    }
     }
     cell.height = b.height;
     if (Known(specifiedHeight)) {
