@@ -1115,6 +1115,14 @@ uint64_t Engine::KnownEpochOf(const dom::Element* element) const {
   return slot->epoch;
 }
 
+uint64_t Engine::CurrentEpochOf(dom::Element* element) {
+  static const bool off = std::getenv("SOLAR_EPOCH_ENSURE_EACH") != nullptr;
+  if (!off && batchChecked_ && !recalcing_ && recalced_ == stamps_) {
+    if (const uint64_t known = KnownEpochOf(element)) return known;
+  }
+  return EpochOf(element);
+}
+
 uint64_t Engine::EpochOf(dom::Element* element) {
   if (element->nodeDocument) {
     if (dom::Element* root = element->nodeDocument->DocumentElement()) Recalc(root);

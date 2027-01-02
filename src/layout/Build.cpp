@@ -1132,13 +1132,29 @@ class Builder {
   }
 
   std::unique_ptr<Box>* SlotOf(Box* old) {
+    // (The boxes of a parent are taken over in their order, mostly: the one after the last found is looked at before the map of where each is. For the rows of a
+    // table of 5000, the map was made and asked for each at every change of one of them.)
+    if (old->parent) {
+      auto& children = old->parent->children;
+      const size_t next = old->parent == slotParent_ ? slotIndex_ + 1 : 0;
+      if (next < children.size() && children[next].get() == old) {
+        slotParent_ = old->parent;
+        slotIndex_ = next;
+        return &children[next];
+      }
+    }
     auto slot = slots_.find(old);
     if (slot == slots_.end()) {
       for (auto& c : old->parent->children) slots_[c.get()] = &c;
       slot = slots_.find(old);
     }
-    return slot == slots_.end() || !*slot->second ? nullptr : slot->second;
+    if (slot == slots_.end() || !*slot->second) return nullptr;
+    slotParent_ = old->parent;
+    slotIndex_ = static_cast<size_t>(slot->second - old->parent->children.data());
+    return slot->second;
   }
+  const Box* slotParent_ = nullptr;  // the parent of the box SlotOf found last, and where it was among its children
+  size_t slotIndex_ = 0;
 
   std::unique_ptr<Box> TakeBox(Box* old) {
     std::unique_ptr<Box>* slot = SlotOf(old);
@@ -1647,7 +1663,14 @@ class Builder {
       Builder* b;
       ~Pop() { b->PopFrame(); }
     } pop{this};
-    for (dom::Node* child : RenderedChildren(node)) {
+    const std::vector<dom::Node*> children = RenderedChildren(node);
+    // (Room for a box for each, at once, where there are many: grown one at a time, a list of 5000 was copied some twenty times, and left half as large again.)
+    if (children.size() >= 16 && parent.children.empty()) {
+      size_t boxes = 0;
+      for (const dom::Node* child : children) boxes += child->IsElement() || child->nodeType == dom::NodeType::Text || child->nodeType == dom::NodeType::CdataSection;
+      parent.children.reserve(boxes);
+    }
+    for (dom::Node* child : children) {
       if (g_previewBudget > 0 && g_visited >= g_previewBudget) {
         lc_.tree.truncated = true;
         break;

@@ -35,7 +35,9 @@ Cascade::Cascade() : slots_(css::kPropertyDefinitionCount) {}
 void Cascade::Clear() {
   for (const PropertyId property : touched_) slots_[property] = Slot();
   touched_.clear();
-  custom_.clear();
+  // (Not clear(): that zeroes every bucket, and the buckets stay as many as the most the map ever held. On a page with a thousand custom properties at its root
+  // that was 17 KB written for each element matched, half of the instructions of a step of style and layout.)
+  if (!custom_.empty()) custom_.erase(custom_.begin(), custom_.end());
 }
 
 void Cascade::Add(PropertyId property, const void* declaration, const Precedence& precedence) {

@@ -33,6 +33,8 @@ bool EverAnimated(const dom::Element* element);
 void SuppressAnimatedValues(bool suppressed);
 // Whether any element is being animated in a way that can change sizes (what a container query looks at).
 bool AnyAnimationAffectsSizes();
+// Whether any element (or pseudo-element) holds values that animations give it.
+bool AnyAnimatedValues();
 bool AnimatedValuesSuppressed();
 // While set, the style of that element (or its pseudo-element) is its starting style: the rules in @starting-style are in the cascade.
 void SetStartingStyleElement(const dom::Element* element, const std::string& pseudo);

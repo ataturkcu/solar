@@ -784,6 +784,15 @@ AttrNode* NodeOfAttr(Quanta::Context& ctx, Attr* attribute);
 // A number that changes whenever any tree does, which the live collections check to know whether what
 // they have found is still so.
 uint64_t TreeVersion();
+// Changes with each change of where a node is (Link, Unlink, a tree let go of whole): what keeps the elements of a document it found knows by it that none came or
+// went (see ClassChangesSince).
+uint64_t LinkVersion();
+// The elements whose class attribute changed while they were in a document (or a shadow tree in one), numbered from 1 as they changed: those numbered after `since`
+// are added to `out`, and ClassChangeCount is the last number. False where more changed since than are kept, when which is not known. Only kept once
+// KeepClassChanges was called: an element in `out` is alive where LinkVersion is as it was at `since` (to be let go of, it is taken out of the tree first).
+uint64_t ClassChangeCount();
+bool ClassChangesSince(uint64_t since, std::vector<Element*>& out);
+void KeepClassChanges();
 // Moves when a name or an id can be found by something else (see WindowNamedElements).
 uint64_t NameVersion();
 // The elements of a document that are in its tree, found by their ids, kept as they come and go (not by walking the tree): the first in the order of the tree, or all of them.

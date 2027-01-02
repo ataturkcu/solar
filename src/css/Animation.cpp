@@ -244,6 +244,7 @@ int g_animatedSlots = 0;  // how many (element, pseudo-element) pairs have value
 
 size_t g_sizingAnimations = 0;
 bool AnyAnimationAffectsSizes() { return g_sizingAnimations > 0; }
+bool AnyAnimatedValues() { return g_animatedSlots > 0; }
 
 namespace {
 // What an animation can give that nothing else is made from: not inherited, and not a length the others take their own from.

@@ -5726,7 +5726,12 @@ bool LonghandTextsOfStyle(const style::ComputedStyle& mine, const uint16_t* ids,
 }
 
 uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch) {
-  if (NewEngine() && InDocumentTree(element)) return structEpoch = DocumentEngine(element).EpochOf(element);
+  if (NewEngine() && InDocumentTree(element)) {
+    // (The epoch as the pass over the tree left it is the element's only where nothing that pass does not follow can have changed its style: what animations give it,
+    // which changes at every frame, and what a slot it is assigned to passes down, as it takes from the slot and not from its parent.)
+    style::Engine& engine = DocumentEngine(element);
+    return structEpoch = AnyAnimatedValues() || dom::HasShadowTrees() ? engine.EpochOf(element) : engine.CurrentEpochOf(element);
+  }
   StyleOf(element);
   const auto& entry = EntryOf(element);
   structEpoch = entry.structEpoch;
