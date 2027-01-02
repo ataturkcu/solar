@@ -284,7 +284,7 @@ class Parser {
       SimpleSelector simple;
       simple.kind = name->name == "*" ? SimpleSelector::Kind::Universal : SimpleSelector::Kind::Type;
       simple.name = name->name;
-      simple.namespaceName = name->namespaceName;
+      if (name->namespaceName) simple.W().namespaceName = name->namespaceName;  // (absent is what a selector has without one)
       compound.simples.push_back(std::move(simple));
     }
     for (;;) {
@@ -329,7 +329,7 @@ class Parser {
     simple.kind = SimpleSelector::Kind::Attribute;
     simple.name = name->name;
     WatchedAttributes::Watch(simple.name);
-    simple.namespaceName = name->namespaceName;
+    if (name->namespaceName) simple.W().namespaceName = name->namespaceName;
     SkipWhitespace();
     // The end of the input closes what is open, as it does everywhere in CSS.
     if (Peek().type == Token::Type::EndOfFile) return simple;
@@ -508,7 +508,7 @@ class Parser {
     if (name == "not" || name == "is" || name == "where" || name == "matches" || name == "-webkit-any") {
       const bool forgiving = name != "not";
       simple.kind = name == "not" ? SimpleSelector::Kind::Not : name == "where" ? SimpleSelector::Kind::Where : SimpleSelector::Kind::Is;
-      simple.list = std::make_shared<SelectorList>(ParseList(forgiving, false));
+      simple.W().list = std::make_shared<SelectorList>(ParseList(forgiving, false));
       SkipWhitespace();
       if (!CloseParen()) throw ParseError();
       return simple;
@@ -517,7 +517,7 @@ class Parser {
       simple.kind = SimpleSelector::Kind::Has;
       SelectorList list = ParseList(false, true);
       if (list.empty()) throw ParseError();
-      simple.list = std::make_shared<SelectorList>(std::move(list));
+      simple.W().list = std::make_shared<SelectorList>(std::move(list));
       SkipWhitespace();
       if (!CloseParen()) throw ParseError();
       return simple;
@@ -526,13 +526,13 @@ class Parser {
       simple.kind = SimpleSelector::Kind::Nth;
       simple.fromEnd = name == "nth-last-child" || name == "nth-last-of-type";
       simple.ofType = name == "nth-of-type" || name == "nth-last-of-type";
-      ParseAnPlusB(simple.a, simple.b);
+      ParseAnPlusB(simple.W().a, simple.W().b);
       SkipWhitespace();
       if (!simple.ofType && Peek().type == Token::Type::Ident && LowerAscii(Peek().value) == "of") {
         ++pos_;
         if (!SkipWhitespace()) throw ParseError();
-        simple.list = std::make_shared<SelectorList>(ParseList(false, false));
-        if (simple.list->empty()) throw ParseError();
+        simple.W().list = std::make_shared<SelectorList>(ParseList(false, false));
+        if (simple.R().list->empty()) throw ParseError();
         SkipWhitespace();
       }
       if (!CloseParen()) throw ParseError();
@@ -544,7 +544,7 @@ class Parser {
         SkipWhitespace();
         const Token& language = Next();
         if (language.type != Token::Type::Ident && language.type != Token::Type::String) throw ParseError();
-        simple.languages.push_back(language.value);
+        simple.W().languages.push_back(language.value);
         SkipWhitespace();
         if (Peek().type == Token::Type::Comma) {
           ++pos_;
@@ -568,9 +568,9 @@ class Parser {
     }
     if (name == "host" || name == "host-context") {
       simple.kind = SimpleSelector::Kind::Host;
-      simple.list = std::make_shared<SelectorList>(ParseList(false, false));
+      simple.W().list = std::make_shared<SelectorList>(ParseList(false, false));
       SkipWhitespace();
-      if (!CloseParen() || simple.list->empty()) throw ParseError();
+      if (!CloseParen() || simple.R().list->empty()) throw ParseError();
       return simple;
     }
     if (name == "heading") {
@@ -579,7 +579,7 @@ class Parser {
         SkipWhitespace();
         const Token& level = Next();
         if (level.type != Token::Type::Number || !level.isInteger) throw ParseError();
-        simple.languages.push_back(std::to_string(static_cast<int>(level.number)));
+        simple.W().languages.push_back(std::to_string(static_cast<int>(level.number)));
         SkipWhitespace();
         if (Peek().type == Token::Type::Comma) {
           ++pos_;
@@ -659,7 +659,7 @@ bool ContainsNestingIn(const ComplexSelector& complex) {
     for (const SimpleSelector& simple : compound.simples) {
       if (simple.kind == SimpleSelector::Kind::Nesting) return true;
       if (g_scopeCounts && simple.kind == SimpleSelector::Kind::Pseudo && simple.pseudo == PseudoClass::Scope) return true;
-      if (simple.list && ContainsNesting(*simple.list)) return true;
+      if (simple.R().list && ContainsNesting(*simple.R().list)) return true;
     }
   }
   return false;
@@ -675,7 +675,7 @@ void MarkScoped(SelectorList& list) {
     for (CompoundSelector& compound : complex.compounds) {
       for (SimpleSelector& simple : compound.simples) {
         if (simple.kind == SimpleSelector::Kind::Nesting) simple.value = "scope";
-        else if (simple.list) MarkScoped(*simple.list);
+        else if (simple.R().list) MarkScoped(*simple.R().list);
       }
     }
   }
@@ -684,8 +684,8 @@ void SetNestingParent(SelectorList& list, const std::shared_ptr<SelectorList>& p
   for (ComplexSelector& complex : list) {
     for (CompoundSelector& compound : complex.compounds) {
       for (SimpleSelector& simple : compound.simples) {
-        if (simple.kind == SimpleSelector::Kind::Nesting) simple.list = parent;
-        else if (simple.list) SetNestingParent(*simple.list, parent);
+        if (simple.kind == SimpleSelector::Kind::Nesting) simple.W().list = parent;
+        else if (simple.R().list) SetNestingParent(*simple.R().list, parent);
       }
     }
   }
@@ -734,7 +734,7 @@ bool ContainsPseudoElement(const SelectorList& list) {
     for (const CompoundSelector& compound : complex.compounds) {
       for (const SimpleSelector& simple : compound.simples) {
         if (simple.kind == SimpleSelector::Kind::PseudoElement) return true;
-        if (simple.list && simple.kind != SimpleSelector::Kind::Nesting && ContainsPseudoElement(*simple.list)) return true;
+        if (simple.R().list && simple.kind != SimpleSelector::Kind::Nesting && ContainsPseudoElement(*simple.R().list)) return true;
       }
     }
   }
@@ -778,8 +778,8 @@ Specificity SpecificityOf(const ComplexSelector& selector) {
           ++result.types;
           break;
         case SimpleSelector::Kind::Nesting:
-          if (simple.list) {
-            const Specificity s = Max(*simple.list);
+          if (simple.R().list) {
+            const Specificity s = Max(*simple.R().list);
             result.ids += s.ids;
             result.classes += s.classes;
             result.types += s.types;
@@ -789,8 +789,8 @@ Specificity SpecificityOf(const ComplexSelector& selector) {
           break;
         case SimpleSelector::Kind::Host:
           ++result.classes;
-          if (simple.list) {
-            const Specificity s = Max(*simple.list);
+          if (simple.R().list) {
+            const Specificity s = Max(*simple.R().list);
             result.ids += s.ids;
             result.classes += s.classes;
             result.types += s.types;
@@ -802,7 +802,7 @@ Specificity SpecificityOf(const ComplexSelector& selector) {
         case SimpleSelector::Kind::Not:
         case SimpleSelector::Kind::Is:
         case SimpleSelector::Kind::Has: {
-          const Specificity s = Max(*simple.list);
+          const Specificity s = Max(*simple.R().list);
           result.ids += s.ids;
           result.classes += s.classes;
           result.types += s.types;
@@ -810,8 +810,8 @@ Specificity SpecificityOf(const ComplexSelector& selector) {
         }
         case SimpleSelector::Kind::Nth: {
           ++result.classes;
-          if (simple.list) {
-            const Specificity s = Max(*simple.list);
+          if (simple.R().list) {
+            const Specificity s = Max(*simple.R().list);
             result.ids += s.ids;
             result.classes += s.classes;
             result.types += s.types;
@@ -843,14 +843,14 @@ std::string SerializeSimple(const SimpleSelector& simple) {
     case K::Type:
     case K::Universal: {
       std::string out;
-      if (simple.namespaceName) out += (*simple.namespaceName == "*" ? "*" : SerializeIdentifier(*simple.namespaceName)) + "|";
+      if (simple.R().namespaceName) out += (*simple.R().namespaceName == "*" ? "*" : SerializeIdentifier(*simple.R().namespaceName)) + "|";
       return out + (simple.kind == K::Universal ? "*" : SerializeIdentifier(simple.name));
     }
     case K::Class: return "." + SerializeIdentifier(simple.name);
     case K::Id: return "#" + SerializeIdentifier(simple.name);
     case K::Attribute: {
       std::string out = "[";
-      if (simple.namespaceName) out += (*simple.namespaceName == "*" ? "*" : SerializeIdentifier(*simple.namespaceName)) + "|";
+      if (simple.R().namespaceName) out += (*simple.R().namespaceName == "*" ? "*" : SerializeIdentifier(*simple.R().namespaceName)) + "|";
       out += SerializeIdentifier(simple.name);
       static const char* const kOps[] = {"", "=", "~=", "|=", "^=", "$=", "*="};
       if (simple.op != AttributeOperator::Exists) {
@@ -863,11 +863,11 @@ std::string SerializeSimple(const SimpleSelector& simple) {
     }
     case K::Nesting: return "&";
     case K::Pseudo: return ":" + simple.name;
-    case K::Host: return ":" + simple.name + (simple.list ? "(" + SerializeSelectorList(*simple.list) + ")" : "");
+    case K::Host: return ":" + simple.name + (simple.R().list ? "(" + SerializeSelectorList(*simple.R().list) + ")" : "");
     case K::Heading: {
-      if (simple.languages.empty()) return ":heading";
+      if (simple.R().languages.empty()) return ":heading";
       std::string out = ":heading(";
-      for (size_t i = 0; i < simple.languages.size(); ++i) out += (i ? ", " : "") + simple.languages[i];
+      for (size_t i = 0; i < simple.R().languages.size(); ++i) out += (i ? ", " : "") + simple.R().languages[i];
       return out + ")";
     }
     case K::PseudoElement: return "::" + simple.name + (simple.value.empty() ? "" : "(" + simple.value + ")");
@@ -877,17 +877,17 @@ std::string SerializeSimple(const SimpleSelector& simple) {
     case K::Where:
     case K::Has: {
       const char* name = simple.kind == K::Not ? "not" : simple.kind == K::Where ? "where" : simple.kind == K::Has ? "has" : "is";
-      return std::string(":") + name + "(" + SerializeSelectorList(*simple.list) + ")";
+      return std::string(":") + name + "(" + SerializeSelectorList(*simple.R().list) + ")";
     }
     case K::Nth: {
       const char* name = simple.ofType ? (simple.fromEnd ? "nth-last-of-type" : "nth-of-type") : (simple.fromEnd ? "nth-last-child" : "nth-child");
-      std::string out = std::string(":") + name + "(" + SerializeAnPlusB(simple.a, simple.b);
-      if (simple.list) out += " of " + SerializeSelectorList(*simple.list);
+      std::string out = std::string(":") + name + "(" + SerializeAnPlusB(simple.R().a, simple.R().b);
+      if (simple.R().list) out += " of " + SerializeSelectorList(*simple.R().list);
       return out + ")";
     }
     case K::Lang: {
       std::string out = ":lang(";
-      for (size_t i = 0; i < simple.languages.size(); ++i) out += (i ? ", " : "") + SerializeString(simple.languages[i]);
+      for (size_t i = 0; i < simple.R().languages.size(); ++i) out += (i ? ", " : "") + SerializeString(simple.R().languages[i]);
       return out + ")";
     }
     case K::Dir: return ":dir(" + simple.value + ")";
@@ -920,7 +920,7 @@ std::string SerializeComplexSelector(const ComplexSelector& selector) {
     const std::vector<SimpleSelector>& simples = selector.compounds[i].simples;
     for (const SimpleSelector& simple : simples) {
       // A universal selector with nothing to say about the namespace is not written when something else follows it.
-      if (simple.kind == SimpleSelector::Kind::Universal && !simple.namespaceName && simples.size() > 1) continue;
+      if (simple.kind == SimpleSelector::Kind::Universal && !simple.R().namespaceName && simples.size() > 1) continue;
       out += SerializeSimple(simple);
     }
   }

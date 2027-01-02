@@ -142,11 +142,11 @@ bool MatchesAttribute(const SimpleSelector& selector, const Element* element) {
     // (In HTML the name of the selector is lowered: the attribute's is then that name, without the lowered copy made for each element.)
     if (html ? !LowersTo(selector.name, attribute->localName.str()) : !(attribute->localName == selector.name)) continue;
     const std::string& name = attribute->localName.str();
-    if (selector.namespaceUri) {
-      if (attribute->namespaceUri != *selector.namespaceUri) continue;
-    } else if (!selector.namespaceName) {
+    if (selector.R().namespaceUri) {
+      if (attribute->namespaceUri != *selector.R().namespaceUri) continue;
+    } else if (!selector.R().namespaceName) {
       if (!attribute->namespaceUri.empty()) continue;
-    } else if (*selector.namespaceName == "") {
+    } else if (*selector.R().namespaceName == "") {
       if (!attribute->namespaceUri.empty()) continue;
     }  // "*": any namespace
     if (selector.op == AttributeOperator::Exists) return true;
@@ -270,7 +270,7 @@ bool IsDisabled(const Element* element) {
 bool SiblingIndex(const Element* element, const SimpleSelector& nth, const MatchContext& context, int& index) {
   const auto counts = [&](const Element* other) {
     if (nth.ofType) return other->localName == element->localName && other->namespaceUri == element->namespaceUri;
-    if (nth.list) return MatchesSelectorListAt(*nth.list, other, context);
+    if (nth.R().list) return MatchesSelectorListAt(*nth.R().list, other, context);
     return true;
   };
   if (!counts(element)) return false;
@@ -284,7 +284,7 @@ bool SiblingIndex(const Element* element, const SimpleSelector& nth, const Match
 bool MatchesNth(const SimpleSelector& selector, const Element* element, const MatchContext& context) {
   int index = 0;
   if (!SiblingIndex(element, selector, context, index)) return false;
-  const long long a = selector.a, b = selector.b;
+  const long long a = selector.R().a, b = selector.R().b;
   if (a == 0) return index == b;
   const long long difference = index - b;
   return difference % a == 0 && difference / a >= 0;
@@ -447,7 +447,7 @@ bool MatchesHasList(const SimpleSelector& selector, const Element* element, cons
     }
     return false;
   };
-  for (const ComplexSelector& relative : *selector.list) {
+  for (const ComplexSelector& relative : *selector.R().list) {
     const auto tryTree = [&](const Node* root, bool includeRoot) {
       for (const Node* node = includeRoot ? root : const_cast<Node*>(root)->NextInTree(root); node; node = const_cast<Node*>(node)->NextInTree(root)) {
         if (node->IsElement() && matchesRelative(relative, element, matchesRelative, relative.compounds.size() - 1, static_cast<const Element*>(node))) return true;
@@ -468,11 +468,11 @@ bool MatchesHasList(const SimpleSelector& selector, const Element* element, cons
 bool MatchesSimple(const SimpleSelector& selector, const Element* element, const MatchContext& context) {
   switch (selector.kind) {
     case SimpleSelector::Kind::Universal:
-      if (selector.namespaceUri && element->namespaceUri != *selector.namespaceUri) return false;
-      return !selector.namespaceName || *selector.namespaceName != "" || element->namespaceUri.empty();
+      if (selector.R().namespaceUri && element->namespaceUri != *selector.R().namespaceUri) return false;
+      return !selector.R().namespaceName || *selector.R().namespaceName != "" || element->namespaceUri.empty();
     case SimpleSelector::Kind::Type: {
-      if (selector.namespaceUri && element->namespaceUri != *selector.namespaceUri) return false;
-      if (selector.namespaceName && *selector.namespaceName == "" && !element->namespaceUri.empty()) return false;
+      if (selector.R().namespaceUri && element->namespaceUri != *selector.R().namespaceUri) return false;
+      if (selector.R().namespaceName && *selector.R().namespaceName == "" && !element->namespaceUri.empty()) return false;
       if (InHtmlDocument(element)) return LowersTo(selector.name, element->localName.str());
       return selector.name == element->localName;
     }
@@ -483,13 +483,13 @@ bool MatchesSimple(const SimpleSelector& selector, const Element* element, const
     }
     case SimpleSelector::Kind::Attribute: return MatchesAttribute(selector, element);
     case SimpleSelector::Kind::Pseudo: return MatchesPseudo(selector.pseudo, element, context);
-    case SimpleSelector::Kind::Not: return !MatchesSelectorListAt(*selector.list, element, context);
+    case SimpleSelector::Kind::Not: return !MatchesSelectorListAt(*selector.R().list, element, context);
     case SimpleSelector::Kind::Is:
-    case SimpleSelector::Kind::Where: return MatchesSelectorListAt(*selector.list, element, context);
+    case SimpleSelector::Kind::Where: return MatchesSelectorListAt(*selector.R().list, element, context);
     case SimpleSelector::Kind::Has: {
       g_hasUse.any = true;
       if (element != g_hasSubject) g_hasUse.other = true;
-      for (const ComplexSelector& relative : *selector.list) {
+      for (const ComplexSelector& relative : *selector.R().list) {
         if (relative.leading == Combinator::NextSibling || relative.leading == Combinator::SubsequentSibling) g_hasUse.sibling = true;
       }
       const bool outermost = g_hasDepth == 0;
@@ -515,7 +515,7 @@ bool MatchesSimple(const SimpleSelector& selector, const Element* element, const
     case SimpleSelector::Kind::Lang: {
       const std::optional<std::string> language = LanguageOf(element);
       if (!language) return false;
-      return std::any_of(selector.languages.begin(), selector.languages.end(), [&](const std::string& range) { return MatchesLanguage(range, *language); });
+      return std::any_of(selector.R().languages.begin(), selector.R().languages.end(), [&](const std::string& range) { return MatchesLanguage(range, *language); });
     }
     case SimpleSelector::Kind::Dir: return DirectionOf(element) == selector.value;
     case SimpleSelector::Kind::State: {
@@ -531,20 +531,20 @@ bool MatchesSimple(const SimpleSelector& selector, const Element* element, const
       return false;
     }
     case SimpleSelector::Kind::Nesting: {
-      if (selector.list) return MatchesSelectorListAt(*selector.list, element, context);
+      if (selector.R().list) return MatchesSelectorListAt(*selector.R().list, element, context);
       // At the top level & is :scope.
       return context.scope ? element == context.scope : IsRoot(element);
     }
     case SimpleSelector::Kind::Host: {
       if (!context.host || element != context.host) return false;
-      if (!selector.list) return true;
+      if (!selector.R().list) return true;
       // The argument is about the host as the tree outside sees it.
       MatchContext outer = context;
       outer.host = nullptr;
-      if (selector.name == "host") return MatchesSelectorListAt(*selector.list, element, outer);
+      if (selector.name == "host") return MatchesSelectorListAt(*selector.R().list, element, outer);
       // :host-context(): the host or one of the elements around it.
       for (const Element* up = element; up;) {
-        if (MatchesSelectorListAt(*selector.list, up, outer)) return true;
+        if (MatchesSelectorListAt(*selector.R().list, up, outer)) return true;
         const dom::Node* parent = dom::ParentOf(up);
         if (!parent) break;
         if (const Element* e = dom::AsElement(parent)) up = e;
@@ -555,9 +555,9 @@ bool MatchesSimple(const SimpleSelector& selector, const Element* element, const
     }
     case SimpleSelector::Kind::Heading: {
       if (!element->IsHtml() || element->localName.size() != 2 || element->localName[0] != 'h' || element->localName[1] < '1' || element->localName[1] > '6') return false;
-      if (selector.languages.empty()) return true;
+      if (selector.R().languages.empty()) return true;
       const int level = element->localName[1] - '0';
-      for (const std::string& wanted : selector.languages) {
+      for (const std::string& wanted : selector.R().languages) {
         if (std::atoi(wanted.c_str()) == level) return true;
       }
       return false;

@@ -70,8 +70,8 @@ class RuleSet {
   void Match(const dom::Element* element, const css::MatchContext& context, const std::function<bool(const css::CssRule&)>& container, std::vector<MatchedRule>& out,
              const AncestorFilter* above = nullptr, bool starting = false, Notes* notes = nullptr) const;
   // What one selector (as Notes numbers it) answers for the element.
-  bool SelectorMatches(uint32_t selector, const dom::Element* element, const css::MatchContext& context) const { return selectors_[selector].compiled->Matches(element, context); }
-  bool SelectorPointerPure(uint32_t selector) const { return selectors_[selector].compiled->PointerPure(); }
+  bool SelectorMatches(uint32_t selector, const dom::Element* element, const css::MatchContext& context) const { return CompiledOf(selectors_[selector]).Matches(element, context); }
+  bool SelectorPointerPure(uint32_t selector) const { return CompiledOf(selectors_[selector]).PointerPure(); }
   // Whether a rule that can be for a pseudo-element of the element, going by its id, classes and name, declares `content`.
   bool MayGiveContent(const dom::Element* element) const;
   // What the set is made of, one entry for each selector of each rule, in order: a number that is another when the rule, its declarations, its layer or what it is
@@ -107,10 +107,15 @@ class RuleSet {
   };
   struct Selector {
     uint32_t rule;  // in rules_
-    std::shared_ptr<const CompiledSelector> compiled;  // (one of the rule's, which all the sets share)
+    uint32_t which;  // of the selectors of `from`
+    const css::CssRule* from;  // the rule whose selectors it is one of (a nested rule's own, or the rule its & stands for)
+    // (One of the rule's, which all the sets share: made when an element first looks at it. Of the tens of thousands of rules of a big page, most are never looked at: each of
+    // them was a compiled selector of some two hundred bytes.)
+    mutable std::shared_ptr<const CompiledSelector> compiled;
     css::Specificity specificity;
     bool content = false;  // (of a pseudo-element's rule) it declares content
   };
+  const CompiledSelector& CompiledOf(const Selector& selector) const;
   // A selector that ends in ::slotted() or ::part(): what is before it, and its argument.
   struct Reaching {
     uint32_t rule;

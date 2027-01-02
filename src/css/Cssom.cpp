@@ -898,11 +898,11 @@ bool ResolveNamespacesImpl(SelectorList& list, const CssStyleSheet* sheet) {
       for (CompoundSelector& compound : complex.compounds) {
         for (SimpleSelector& simple : compound.simples) {
           const bool named = simple.kind == SimpleSelector::Kind::Type || simple.kind == SimpleSelector::Kind::Universal || simple.kind == SimpleSelector::Kind::Attribute;
-          if (named && simple.namespaceName && *simple.namespaceName != "*" && !simple.namespaceName->empty() && !declared(*simple.namespaceName)) return false;
-          if (named && !hasDefault && simple.kind != SimpleSelector::Kind::Attribute && simple.namespaceName && *simple.namespaceName == "*") simple.namespaceName.reset();
-          if (named && simple.namespaceName && *simple.namespaceName != "*" && !simple.namespaceName->empty()) simple.namespaceUri = uriOf(*simple.namespaceName);
-          else if (named && !simple.namespaceName && hasDefault && simple.kind != SimpleSelector::Kind::Attribute) simple.namespaceUri = defaultUri;
-          if (simple.list && !walk(*simple.list)) return false;
+          if (named && simple.R().namespaceName && *simple.R().namespaceName != "*" && !simple.R().namespaceName->empty() && !declared(*simple.R().namespaceName)) return false;
+          if (named && !hasDefault && simple.kind != SimpleSelector::Kind::Attribute && simple.R().namespaceName && *simple.R().namespaceName == "*") simple.W().namespaceName.reset();
+          if (named && simple.R().namespaceName && *simple.R().namespaceName != "*" && !simple.R().namespaceName->empty()) simple.W().namespaceUri = uriOf(*simple.R().namespaceName);
+          else if (named && !simple.R().namespaceName && hasDefault && simple.kind != SimpleSelector::Kind::Attribute) simple.W().namespaceUri = defaultUri;
+          if (simple.R().list && !walk(*simple.R().list)) return false;
         }
       }
     }

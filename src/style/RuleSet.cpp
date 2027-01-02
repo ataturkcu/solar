@@ -336,6 +336,20 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
   signedBy_.push_back(static_cast<uint32_t>(rules_.size() - 1));
 }
 
+const CompiledSelector& RuleSet::CompiledOf(const Selector& selector) const {
+  if (!selector.compiled) {
+    const css::CssRule& selectors = *selector.from;
+    if (!selectors.compiled) {
+      auto all = std::make_shared<std::vector<CompiledSelector>>();
+      all->reserve(selectors.selectors->size());
+      for (const css::ComplexSelector& each : *selectors.selectors) all->emplace_back(each);
+      selectors.compiled = std::move(all);
+    }
+    selector.compiled = std::shared_ptr<const CompiledSelector>(selectors.compiled, &(*selectors.compiled)[selector.which]);
+  }
+  return *selector.compiled;
+}
+
 void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const Place& place) {
   // (One with nothing to match is not among the rules: each of those has an entry in the signature.)
   if (std::all_of(selectors.selectors->begin(), selectors.selectors->end(), [](const css::ComplexSelector& s) { return s.compounds.empty(); })) return;
@@ -365,14 +379,8 @@ void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const
     features_.Add(selector);
     Sign(rules_.back(), selectors, Invalidation::KeyOf(selector.compounds.back()));
     const auto at = static_cast<uint32_t>(selectors_.size());
-    if (!selectors.compiled) {
-      auto all = std::make_shared<std::vector<CompiledSelector>>();
-      all->reserve(selectors.selectors->size());
-      for (const css::ComplexSelector& each : *selectors.selectors) all->emplace_back(each);
-      selectors.compiled = std::move(all);
-    }
     const size_t which = static_cast<size_t>(&selector - selectors.selectors->data());
-    selectors_.push_back({number, std::shared_ptr<const CompiledSelector>(selectors.compiled, &(*selectors.compiled)[which]), css::SpecificityOf(selector)});
+    selectors_.push_back({number, static_cast<uint32_t>(which), &selectors, nullptr, css::SpecificityOf(selector)});
     bool pseudo = false;
     for (const SimpleSelector& simple : selector.compounds.back().simples) pseudo = pseudo || simple.kind == SimpleSelector::Kind::PseudoElement;
     Index& index = index_[pseudo];
@@ -402,7 +410,7 @@ bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint
     else if (simple.kind == SimpleSelector::Kind::Type) name = &simple;
     else if (simple.kind == SimpleSelector::Kind::Attribute) attribute = &simple;
     else if (simple.kind == SimpleSelector::Kind::Pseudo && simple.pseudo == css::PseudoClass::Root) root = true;
-    else if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.list && !simple.list->empty()) choice = &simple;
+    else if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) choice = &simple;
   }
   // (An HTML element has its name and its attributes' names in lower case, another as it was written.)
   const auto both = [&](std::unordered_map<std::string_view, std::vector<uint32_t>>& map, const dom::Name& written) {
@@ -421,7 +429,7 @@ bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint
   else if (choice) {
     // (One of these: the selector is looked at by whatever any of them asks for, if each asks for something.)
     Index tried;
-    for (const css::ComplexSelector& each : *choice->list) {
+    for (const css::ComplexSelector& each : *choice->R().list) {
       if (each.compounds.empty() || !PutByKey(tried, each.compounds.back(), at)) return false;
     }
     const auto take = [](std::unordered_map<std::string_view, std::vector<uint32_t>>& into, const std::unordered_map<std::string_view, std::vector<uint32_t>>& from) {
@@ -594,23 +602,23 @@ void RuleSet::Match(const dom::Element* element, const css::MatchContext& contex
       else {
         // (What the elements above lack is a matter of their names and attributes: it is so for all that are alike, and nothing to note. A page with a rule
         // .cN:hover > b for each of a thousand N had a thousand notes of each b, sixteen kilobytes of each kind of element kept.)
-        if (above && !selector.compiled->CanMatch(*above)) continue;
-        const bool yes = selector.compiled->Matches(element, context);
-        if (!selector.compiled->Pure()) notes->impure.push_back({at, yes});
+        if (above && !CompiledOf(selector).CanMatch(*above)) continue;
+        const bool yes = CompiledOf(selector).Matches(element, context);
+        if (!CompiledOf(selector).Pure()) notes->impure.push_back({at, yes});
         if (yes && holds(rule.container)) matched(selector.rule, selector.specificity, UINT32_MAX);
         continue;
       }
     }
-    if (above && !selector.compiled->CanMatch(*above)) continue;
+    if (above && !CompiledOf(selector).CanMatch(*above)) continue;
     if (rule.starting && !starting) continue;
     if (rule.scope < 0) {
-      if (selector.compiled->Matches(element, context) && holds(rule.container)) matched(selector.rule, selector.specificity, UINT32_MAX);
+      if (CompiledOf(selector).Matches(element, context) && holds(rule.container)) matched(selector.rule, selector.specificity, UINT32_MAX);
       continue;
     }
     for (const auto& [root, distance] : rootsOf(rule.scope)) {
       css::MatchContext scoped = context;
       scoped.scope = root;
-      if (selector.compiled->Matches(element, scoped) && holds(rule.container)) matched(selector.rule, selector.specificity, distance);
+      if (CompiledOf(selector).Matches(element, scoped) && holds(rule.container)) matched(selector.rule, selector.specificity, distance);
     }
   }
   if (bare_.empty()) return;

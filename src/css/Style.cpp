@@ -510,7 +510,7 @@ bool CompoundKey(const CompoundSelector& compound, uint64_t& key, int depth = 0)
     if (simple.kind == SimpleSelector::Kind::Type && !simple.name.empty() && simple.name != "*") { key = KeyHash(3, simple.name, true); return true; }
   }
   for (const SimpleSelector& simple : compound.simples) {
-    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.namespaceName && !simple.namespaceUri && !simple.name.empty()) { key = KeyHash(5, simple.name, true); return true; }
+    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.R().namespaceName && !simple.R().namespaceUri && !simple.name.empty()) { key = KeyHash(5, simple.name, true); return true; }
   }
   (void)depth;
   return false;
@@ -537,10 +537,10 @@ bool KeysOf(const SelectorList& list, std::vector<uint64_t>& keys, std::vector<u
         else {
           // :is() and :where(): an element has one of the keys of its alternatives, when each has one.
           for (const SimpleSelector& simple : last.simples) {
-            if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.list && !simple.list->empty()) {
+            if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) {
               std::vector<uint64_t> inner;
               bool all = true;
-              for (const ComplexSelector& alternative : *simple.list) {
+              for (const ComplexSelector& alternative : *simple.R().list) {
                 uint64_t k = 0;
                 if (alternative.compounds.empty() || !CompoundKey(alternative.compounds.back(), k)) { all = false; break; }
                 inner.push_back(k);
@@ -622,17 +622,17 @@ bool KeysOfComplex(const ComplexSelector& selector, std::vector<uint64_t>& out, 
     if (simple.kind == SimpleSelector::Kind::Type && !simple.name.empty() && simple.name != "*") { out.push_back(KeyHash(3, simple.name, true) ^ marker); return true; }
   }
   for (const SimpleSelector& simple : last.simples) {
-    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.namespaceName && !simple.namespaceUri && !simple.name.empty()) { out.push_back(KeyHash(5, simple.name, true) ^ marker); return true; }
+    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.R().namespaceName && !simple.R().namespaceUri && !simple.name.empty()) { out.push_back(KeyHash(5, simple.name, true) ^ marker); return true; }
   }
   for (const SimpleSelector& simple : last.simples) {
     if (simple.kind == SimpleSelector::Kind::Pseudo && simple.pseudo == PseudoClass::Root) { out.push_back(KeyHash(6, "root", false) ^ marker); return true; }
   }
   if (marker == 0) {
     for (const SimpleSelector& simple : last.simples) {
-      if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.list && !simple.list->empty()) {
+      if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) {
         const size_t before = out.size();
         bool all = true;
-        for (const ComplexSelector& inner : *simple.list) {
+        for (const ComplexSelector& inner : *simple.R().list) {
           if (!KeysOfComplex(inner, out, depth + 1)) { all = false; break; }
         }
         if (all) return true;
@@ -1851,7 +1851,7 @@ void AddCompoundKeys(const CompoundSelector& compound, AncestorKeys& out, const 
       case SimpleSelector::Kind::Host: out.everything = true; break;
       default: break;
     }
-    if (simple.list) AddAllKeys(*simple.list, out);
+    if (simple.R().list) AddAllKeys(*simple.R().list, out);
   }
 }
 
@@ -1879,18 +1879,18 @@ void CollectAncestorKeys(const SelectorList& list, AncestorKeys& out) {
     for (size_t i = 0; i + 1 < complex.compounds.size(); ++i) AddCompoundKeys(complex.compounds[i], out, &subject);
     for (const SimpleSelector& simple : complex.compounds.back().simples) {
       if (simple.kind == SimpleSelector::Kind::Host) out.everything = true;
-      if (!simple.list) continue;
+      if (!simple.R().list) continue;
       if (simple.kind == SimpleSelector::Kind::Has) continue;  // (what is under the subject: told by the :has() of it)
       if (simple.kind == SimpleSelector::Kind::Not || simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) {
         // (What is asked inside is of the same element, from further up: any element may be the one.)
-        for (const ComplexSelector& inner : *simple.list) {
+        for (const ComplexSelector& inner : *simple.R().list) {
           for (size_t i = 0; i + 1 < inner.compounds.size(); ++i) AddCompoundKeys(inner.compounds[i], out, nullptr);
           if (!inner.compounds.empty()) {
-            for (const SimpleSelector& s2 : inner.compounds.back().simples) if (s2.list && s2.kind != SimpleSelector::Kind::Has) AddAllKeys(*s2.list, out);
+            for (const SimpleSelector& s2 : inner.compounds.back().simples) if (s2.R().list && s2.kind != SimpleSelector::Kind::Has) AddAllKeys(*s2.R().list, out);
           }
         }
       } else {
-        AddAllKeys(*simple.list, out);  // (a nested & is the rule around it; :nth-child(of S) counts what S says of the siblings)
+        AddAllKeys(*simple.R().list, out);  // (a nested & is the rule around it; :nth-child(of S) counts what S says of the siblings)
       }
     }
   }
@@ -3338,7 +3338,7 @@ style::Engine& DocumentEngine(dom::Element* element) {
               for (char& c : lowered) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
               out.insert(std::move(lowered));
             }
-            if (simple.list) for (const ComplexSelector& each : *simple.list) walk(each);
+            if (simple.R().list) for (const ComplexSelector& each : *simple.R().list) walk(each);
           }
         }
       };
@@ -4814,16 +4814,16 @@ bool DirtyKeysOf(const ComplexSelector& selector, std::unordered_set<uint64_t>& 
     if (simple.kind == SimpleSelector::Kind::Type && !simple.name.empty() && simple.name != "*") { keys.insert(KeyHash(3, simple.name, true)); return true; }
   }
   for (const SimpleSelector& simple : last.simples) {
-    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.namespaceName && !simple.namespaceUri && !simple.name.empty()) { keys.insert(KeyHash(5, simple.name, true)); return true; }
+    if (simple.kind == SimpleSelector::Kind::Attribute && !simple.R().namespaceName && !simple.R().namespaceUri && !simple.name.empty()) { keys.insert(KeyHash(5, simple.name, true)); return true; }
   }
   for (const SimpleSelector& simple : last.simples) {
     if (simple.kind == SimpleSelector::Kind::Pseudo && simple.pseudo == PseudoClass::Root) { keys.insert(KeyHash(6, "root", false)); return true; }
   }
   for (const SimpleSelector& simple : last.simples) {
-    if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.list && !simple.list->empty()) {
+    if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) {
       std::unordered_set<uint64_t> inner;
       bool all = true;
-      for (const ComplexSelector& alternative : *simple.list) {
+      for (const ComplexSelector& alternative : *simple.R().list) {
         if (!DirtyKeysOf(alternative, inner, depth + 1)) { all = false; break; }
       }
       if (all) { keys.insert(inner.begin(), inner.end()); return true; }
@@ -5236,7 +5236,7 @@ bool HasStateIn(const SelectorList& list) {
     for (const CompoundSelector& c : s.compounds) {
       for (const SimpleSelector& simple : c.simples) {
         if (simple.kind == SimpleSelector::Kind::Pseudo && IsStatePseudo(simple.pseudo)) return true;
-        if (simple.list && HasStateIn(*simple.list)) return true;
+        if (simple.R().list && HasStateIn(*simple.R().list)) return true;
       }
     }
   }
@@ -5268,10 +5268,10 @@ void ScanComplex(const ComplexSelector& selector, SelectorFeatures& f, bool inAn
             default: break;
           }
           break;
-        case SimpleSelector::Kind::Has: f.has = true; if (simple.list) { ScanList(*simple.list, f, true, owner ? owner : &compound); if (HasStateIn(*simple.list)) { f.stateAncestor = true; f.stateCompounds.push_back(owner ? owner : &compound); } } break;
-        case SimpleSelector::Kind::Nth: f.structural = true; f.nth = true; if (simple.list) { f.sibling = true; ScanList(*simple.list, f); } break;  // ("of S": the siblings' own attributes count)
+        case SimpleSelector::Kind::Has: f.has = true; if (simple.R().list) { ScanList(*simple.R().list, f, true, owner ? owner : &compound); if (HasStateIn(*simple.R().list)) { f.stateAncestor = true; f.stateCompounds.push_back(owner ? owner : &compound); } } break;
+        case SimpleSelector::Kind::Nth: f.structural = true; f.nth = true; if (simple.R().list) { f.sibling = true; ScanList(*simple.R().list, f); } break;  // ("of S": the siblings' own attributes count)
         case SimpleSelector::Kind::Not: case SimpleSelector::Kind::Is: case SimpleSelector::Kind::Where: case SimpleSelector::Kind::Nesting:
-          if (simple.list) ScanList(*simple.list, f, ancestor, owner ? owner : &compound);
+          if (simple.R().list) ScanList(*simple.R().list, f, ancestor, owner ? owner : &compound);
           break;
         // (:host is for a shadow host and what a shadow tree gives it: those elements are not reused by their styles in any case -- `shadowed` in Validate -- and nothing else can be matched by it.)
         case SimpleSelector::Kind::Host: break;
@@ -5305,7 +5305,7 @@ bool ListAsksPlace(const SelectorList& list) {
     for (const CompoundSelector& compound : selector.compounds) {
       for (const SimpleSelector& simple : compound.simples) {
         if (simple.kind == SimpleSelector::Kind::Nth || simple.kind == SimpleSelector::Kind::Has) return true;
-        if (simple.list && ListAsksPlace(*simple.list)) return true;
+        if (simple.R().list && ListAsksPlace(*simple.R().list)) return true;
       }
     }
   }
@@ -5329,7 +5329,7 @@ void NotePositionKeys(const SelectorList& list, ShareFeatures& out) {
     const CompoundSelector& subject = selector.compounds.back();
     for (const SimpleSelector& simple : subject.simples) {
       if (simple.kind == SimpleSelector::Kind::Nth || simple.kind == SimpleSelector::Kind::Has) asks = true;
-      if (simple.list && ListAsksPlace(*simple.list)) asks = true;
+      if (simple.R().list && ListAsksPlace(*simple.R().list)) asks = true;
     }
     if (!asks) continue;
     bool found = false;
@@ -5360,7 +5360,7 @@ bool SimpleAsksStructure(const SimpleSelector& simple) {
       default: break;
     }
   }
-  if (simple.list) for (const ComplexSelector& inner : *simple.list) if (ComplexAsksStructure(inner)) return true;
+  if (simple.R().list) for (const ComplexSelector& inner : *simple.R().list) if (ComplexAsksStructure(inner)) return true;
   return false;
 }
 
@@ -5373,7 +5373,7 @@ bool ComplexAsksStructure(const ComplexSelector& selector) {
 
 bool SimpleIsNested(const SimpleSelector& simple) {
   if (simple.kind == SimpleSelector::Kind::Nesting) return true;
-  if (simple.list) for (const ComplexSelector& inner : *simple.list) for (const CompoundSelector& compound : inner.compounds) for (const SimpleSelector& s : compound.simples) if (SimpleIsNested(s)) return true;
+  if (simple.R().list) for (const ComplexSelector& inner : *simple.R().list) for (const CompoundSelector& compound : inner.compounds) for (const SimpleSelector& s : compound.simples) if (SimpleIsNested(s)) return true;
   return false;
 }
 
@@ -5439,8 +5439,8 @@ bool SimpleAsksPlace(const SimpleSelector& simple) {
   if (simple.kind == SimpleSelector::Kind::Has) return false;
   if (simple.kind == SimpleSelector::Kind::Nth) return true;
   if (simple.kind == SimpleSelector::Kind::Pseudo && SimpleAsksStructure(simple)) return true;
-  if (simple.list) {
-    for (const ComplexSelector& inner : *simple.list) {
+  if (simple.R().list) {
+    for (const ComplexSelector& inner : *simple.R().list) {
       for (const Combinator c : inner.combinators) if (IsSiblingCombinator(c)) return true;
       if (IsSiblingCombinator(inner.leading)) return true;
       for (const CompoundSelector& compound : inner.compounds) for (const SimpleSelector& nested : compound.simples) if (SimpleAsksPlace(nested)) return true;
@@ -5459,10 +5459,10 @@ bool KeysOfCompound(const CompoundSelector& compound, std::unordered_set<uint64_
     }
   }
   for (const SimpleSelector& simple : compound.simples) {
-    if ((simple.kind != SimpleSelector::Kind::Nesting && simple.kind != SimpleSelector::Kind::Is && simple.kind != SimpleSelector::Kind::Where) || !simple.list || depth > 6) continue;
+    if ((simple.kind != SimpleSelector::Kind::Nesting && simple.kind != SimpleSelector::Kind::Is && simple.kind != SimpleSelector::Kind::Where) || !simple.R().list || depth > 6) continue;
     std::unordered_set<uint64_t> keys;
     bool all = true;
-    for (const ComplexSelector& inner : *simple.list) all = all && !inner.compounds.empty() && KeysOfCompound(inner.compounds.back(), keys, depth + 1);
+    for (const ComplexSelector& inner : *simple.R().list) all = all && !inner.compounds.empty() && KeysOfCompound(inner.compounds.back(), keys, depth + 1);
     if (!all || keys.empty()) continue;
     out.insert(keys.begin(), keys.end());
     return true;
@@ -5478,7 +5478,7 @@ void NoteAboveKeys(const ComplexSelector& selector, bool above, ShareFeatures& o
     const CompoundSelector& compound = selector.compounds[at];
     if (at >= upTo) {
       for (const SimpleSelector& simple : compound.simples) {
-        if (simple.list && simple.kind != SimpleSelector::Kind::Has) for (const ComplexSelector& inner : *simple.list) NoteAboveKeys(inner, false, out);
+        if (simple.R().list && simple.kind != SimpleSelector::Kind::Has) for (const ComplexSelector& inner : *simple.R().list) NoteAboveKeys(inner, false, out);
       }
       continue;
     }
@@ -5737,7 +5737,7 @@ StyleReuse StyleReuseFor(dom::Document* document) {
     CompoundSelector stripped;
     for (const SimpleSelector& simple : compound->simples) {
       if (simple.kind == SimpleSelector::Kind::Pseudo && IsStatePseudo(simple.pseudo)) continue;
-      if (simple.list && HasStateIn(*simple.list)) continue;
+      if (simple.R().list && HasStateIn(*simple.R().list)) continue;
       stripped.simples.push_back(simple);
     }
     single.compounds.push_back(std::move(stripped));
@@ -5753,7 +5753,7 @@ void NotePseudoNames(const SelectorList& list, std::unordered_set<std::string>& 
     for (const CompoundSelector& compound : selector.compounds) {
       for (const SimpleSelector& simple : compound.simples) {
         if (simple.kind == SimpleSelector::Kind::PseudoElement) names.insert(simple.name);
-        if (simple.list) NotePseudoNames(*simple.list, names);
+        if (simple.R().list) NotePseudoNames(*simple.R().list, names);
       }
     }
   }
