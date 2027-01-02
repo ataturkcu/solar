@@ -964,7 +964,20 @@ bool ExpandDeclaration(const std::string& name, const std::string& text, std::ve
   }
   std::vector<Longhand> made;
   const bool ok = ExpandDeclarationOnce(name, text, made);
-  if (kept.size() > 60000) kept.clear();
+  // (Kept up to about 2 MB, not 60,000 declarations: a page that writes its elements' style from its scripts has a new text each time, a position or a size a frame,
+  // and the kept ones came to tens of megabytes that were asked for once.)
+  static size_t keptBytes = 0;
+  size_t bytes = 96 + key.size() + made.capacity() * sizeof(Longhand);
+  for (const Longhand& longhand : made) {
+    for (const std::string* part : {&longhand.name, &longhand.value, &longhand.pendingShorthand, &longhand.pendingText}) {
+      if (part->capacity() > 15) bytes += part->capacity() + 1;
+    }
+  }
+  if (keptBytes + bytes > (size_t{2} << 20)) {
+    kept.clear();
+    keptBytes = 0;
+  }
+  keptBytes += bytes;
   kept.emplace(std::move(key), std::make_pair(ok, made));
   if (ok) out.insert(out.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
   return ok;
