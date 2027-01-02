@@ -562,7 +562,17 @@ bool KeysOf(const SelectorList& list, std::vector<uint64_t>& keys, std::vector<u
 }
 
 
+// How many rules the older cascade has worked out the keys of (see RuleIndex): it does all of a sheet's the first time an element is styled by it.
+extern bool g_engineAsking;
+size_t g_quickKeyed = 0;
+// Why the older cascade was asked for the style of an element, the first time for each (see OldEngineCounts).
+struct OldCauses {
+  size_t detached = 0, pseudo = 0, asking = 0, other = 0;
+  std::map<std::string, size_t> pseudos;
+} g_oldCauses;
+
 void WorkOutQuickKeys(CssRule& rule) {
+  ++g_quickKeyed;
   if (rule.kind == RuleKind::Media || rule.kind == RuleKind::Supports) { WorkOutGroupKeys(rule); return; }
   CssRule::Quick& q = rule.QuickMut();
   q.state = rule.selectors && KeysOf(*rule.selectors, q.keys, q.markers) ? 1 : 2;
@@ -3043,6 +3053,14 @@ void BuildUntimed(dom::Element* element, ElementStyle& style, const std::string&
 
 void Build(dom::Element* element, ElementStyle& style, const std::string& pseudo) {
   static const bool debug = std::getenv("SOLAR_STYLE_DEBUG") != nullptr;
+  if (!style.built) {
+    if (!InDocumentTree(element)) ++g_oldCauses.detached;
+    else if (!pseudo.empty()) {
+      ++g_oldCauses.pseudo;
+      if (g_oldCauses.pseudos.size() < 16 || g_oldCauses.pseudos.count(pseudo)) ++g_oldCauses.pseudos[pseudo];
+    } else if (g_engineAsking) ++g_oldCauses.asking;
+    else ++g_oldCauses.other;
+  }
   if (!debug) {
     const bool was = style.built;
     BuildUntimed(element, style, pseudo);
@@ -4535,6 +4553,9 @@ std::string Resolver::ComputeInner(dom::Element* element, const std::string& pro
   if (!element) return "";
   // The initial value, asked for by the root of the tree.
   const bool initialOnly = property.rfind("\x01initial:", 0) == 0;
+  // An element out of a document has no computed style, and a name that is no property has no value: the older cascade is not made for them (a page that asks of the
+  // elements it makes before it puts them in had every rule of every sheet keyed by it).
+  if (!initialOnly && !property.starts_with("--") && (!InDocumentTree(element) || !FindProperty(property))) return "";
   // (What was worked out before is answered at once: the style is made, and its parents', when it is not there yet.)
   ElementStyle* madeStyle = nullptr;
   if (!initialOnly) {
@@ -6919,6 +6940,12 @@ void OldEngineCounts(size_t& elements, size_t& pseudoStyles, std::string& pseudo
   }
   pseudoNames.clear();
   for (const auto& [name, count] : by) pseudoNames += (pseudoNames.empty() ? "" : ", ") + name + " " + std::to_string(count);
+  // (Why it was asked, and how many rules it keyed: the keys of every rule of a sheet are worked out the first time.)
+  const OldCauses& c = g_oldCauses;
+  std::string pseudos;
+  for (const auto& [name, count] : c.pseudos) pseudos += (pseudos.empty() ? "" : " ") + name + ":" + std::to_string(count);
+  pseudoNames += std::string(pseudoNames.empty() ? "" : "; ") + "asked for " + std::to_string(c.detached) + " out of the document, " + std::to_string(c.pseudo) + " pseudo-elements" +
+                 (pseudos.empty() ? "" : " (" + pseudos + ")") + ", " + std::to_string(c.asking) + " inside the new one, " + std::to_string(c.other) + " other; rules keyed " + std::to_string(g_quickKeyed);
 }
 
 }  // namespace solar::css
