@@ -311,11 +311,24 @@ void SleepingSelectors::Free(SleepingSelectors* summary) {
   if (summary) ::operator delete(summary);  // (what it holds is plain: the names are the tree's)
 }
 
-void CssRule::RuleSelectors::DropSleeping() {
-  if (!Asleep()) return;
-  SleepingSelectors::Free(const_cast<SleepingSelectors*>(Sleeping()));
-  list_ = nullptr;
-  --g_sleepingRules;
+void CssRule::RuleSelectors::Drop() {
+  if (Asleep()) {
+    SleepingSelectors::Free(const_cast<SleepingSelectors*>(Sleeping()));
+    --g_sleepingRules;
+  } else if (bits_ & kShared) {
+    delete HeldShared();
+  } else {
+    delete reinterpret_cast<SelectorList*>(bits_);
+  }
+  bits_ = 0;
+}
+
+const std::shared_ptr<SelectorList>& CssRule::RuleSelectors::Shared() const {
+  static const std::shared_ptr<SelectorList> none;
+  if (Asleep()) Wake();
+  if (!bits_) return none;
+  if (!(bits_ & kShared)) bits_ = reinterpret_cast<uintptr_t>(new std::shared_ptr<SelectorList>(reinterpret_cast<SelectorList*>(bits_))) | kShared;
+  return *HeldShared();
 }
 
 bool CssRule::RuleSelectors::PreludeOf(uint32_t& offset, uint16_t& length) const {
@@ -359,7 +372,7 @@ std::optional<SelectorList> CssRule::RuleSelectors::Reparse() const {
 }
 
 const SelectorList& CssRule::RuleSelectors::Peek(std::optional<SelectorList>& scratch) const {
-  if (!Asleep()) return *list_;
+  if (!Asleep()) return *get();
   scratch = Reparse();
   if (!scratch) scratch.emplace();
   return *scratch;
@@ -370,7 +383,8 @@ void CssRule::RuleSelectors::Sleep(SleepingSelectors* summary) {
     SleepingSelectors::Free(summary);
     return;
   }
-  list_ = std::shared_ptr<SelectorList>(std::shared_ptr<SelectorList>(), reinterpret_cast<SelectorList*>(reinterpret_cast<uintptr_t>(summary) | 1));
+  const_cast<RuleSelectors*>(this)->Drop();
+  bits_ = reinterpret_cast<uintptr_t>(summary) | kAsleep;
   ++g_sleepingRules;
 }
 
@@ -385,7 +399,7 @@ void CssRule::RuleSelectors::Wake() const {
   }
   SleepingSelectors::Free(const_cast<SleepingSelectors*>(Sleeping()));
   --g_sleepingRules;
-  list_ = std::make_shared<SelectorList>(std::move(*list));
+  bits_ = reinterpret_cast<uintptr_t>(new SelectorList(std::move(*list)));
 }
 
 CssDeclarations* CssRule::RuleStyle::Get() const {
@@ -944,7 +958,7 @@ void CssRule::Visit(Quanta::Visitor& visitor) {
   visitor.Mark(style.Made());
   for (CssRule* rule : rules) visitor.Mark(rule);
   visitor.Mark(ruleList());
-  visitor.Mark(media);
+  visitor.Mark(media());
   visitor.Mark(importedSheet());
 }
 
@@ -999,10 +1013,10 @@ std::string CssRule::CssText() const {
       std::string out = "@import " + SerializeUrl(href());
       if (!layerName().empty()) out += layerName() == "\x01" ? " layer" : " layer(" + layerName() + ")";
       if (!supportsText().empty()) out += " supports(" + supportsText() + ")";
-      if (media && !media->queries.empty()) out += " " + media->Text();
+      if (media() && !media()->queries.empty()) out += " " + media()->Text();
       return out + ";";
     }
-    case RuleKind::Media: return "@media " + (media ? media->Text() : std::string()) + GroupBody(*this).replace(0, 0, "");
+    case RuleKind::Media: return "@media " + (media() ? media()->Text() : std::string()) + GroupBody(*this).replace(0, 0, "");
     case RuleKind::Supports: return "@supports " + supportsText() + GroupBody(*this);
     case RuleKind::Namespace: return "@namespace " + (prefix().empty() ? "" : SerializeIdentifier(prefix()) + " ") + SerializeUrl(namespaceUri()) + ";";
     case RuleKind::FontFace: return "@font-face { " + (style ? style->Serialize() : "") + " }";
@@ -1527,8 +1541,8 @@ CssRule* BuildImport(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, Css
     if (!TakeUrl(syntax.prelude, i, address)) return nullptr;
     rule->ExtrasMut().href = address;
   }
-  rule->media = NewMediaList(ctx);
-  rule->media->ownerRule = rule;
+  rule->SetMedia(NewMediaList(ctx));
+  rule->media()->ownerRule = rule;
   ComponentValues rest;
   for (; i < syntax.prelude.size(); ++i) {
     const ComponentValue& v = syntax.prelude[i];
@@ -1559,7 +1573,7 @@ CssRule* BuildImport(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, Css
     }
     rest.push_back(v);
   }
-  rule->media->SetText(SerializeTrimmed(rest));
+  rule->media()->SetText(SerializeTrimmed(rest));
   (void)sheet;
   return rule;
 }
@@ -1626,9 +1640,9 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
   } else if (name == "media") {
     if (!syntax.hasBlock) return nullptr;
     rule = NewRule(ctx, RuleKind::Media);
-    rule->media = NewMediaList(ctx);
-    rule->media->ownerRule = rule;
-    rule->media->SetText(SerializeTrimmed(syntax.prelude));
+    rule->SetMedia(NewMediaList(ctx));
+    rule->media()->ownerRule = rule;
+    rule->media()->SetText(SerializeTrimmed(syntax.prelude));
     rule->parentRule = parent;
     rule->parentSheet = sheet;
     FillGroup(ctx, rule, syntax, sheet, InNesting(parent) ? 2 : 0);
@@ -2145,7 +2159,7 @@ void ProcessImports(Context& ctx, CssStyleSheet* sheet, const SheetLoader& load,
     imported->href = address;
     imported->hasHref = true;
     imported->baseUrl = address;
-    if (rule->media) imported->media = rule->media;  // the same list
+    if (rule->media()) imported->media = rule->media();  // the same list
     imported->pendingAttach = true;
     ParseSheetInto(ctx, imported, *text);
     rule->ExtrasMut().importedSheet = imported;

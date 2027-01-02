@@ -1028,7 +1028,7 @@ struct Gatherer {
           if (startingMode || collecting) Rules(rule->rules, layer, outer);
           break;
         case RuleKind::Media:
-          if (!rule->media || MediaListMatches(rule->media->queries, media)) Rules(rule->rules, layer, outer);
+          if (!rule->media() || MediaListMatches(rule->media()->queries, media)) Rules(rule->rules, layer, outer);
           break;
         case RuleKind::Supports:
           if (SupportsText(rule->supportsText())) Rules(rule->rules, layer, outer);
@@ -1066,7 +1066,7 @@ struct Gatherer {
         case RuleKind::Import: {
           CssStyleSheet* imported = rule->importedSheet();
           if (imported && imported->disabled) break;
-          if (rule->media && !MediaListMatches(rule->media->queries, media)) break;
+          if (rule->media() && !MediaListMatches(rule->media()->queries, media)) break;
           if (!rule->supportsText().empty() && !SupportsText(rule->supportsText())) break;
           const std::string savedPath = layerPath;
           int id = layer;
@@ -1109,7 +1109,7 @@ struct Gatherer {
     for (CssRule* rule : rules) {
       switch (rule->kind) {
         case RuleKind::Media:
-          if (!rule->media || MediaListMatches(rule->media->queries, media)) Flatten(rule->rules, layer, out, unsafe, onlyTails);
+          if (!rule->media() || MediaListMatches(rule->media()->queries, media)) Flatten(rule->rules, layer, out, unsafe, onlyTails);
           break;
         case RuleKind::Supports:
           if (SupportsText(rule->supportsText())) Flatten(rule->rules, layer, out, unsafe, onlyTails);
@@ -1118,7 +1118,7 @@ struct Gatherer {
         case RuleKind::Import: {
           CssStyleSheet* imported = rule->importedSheet();
           if (imported && imported->disabled) break;
-          if (rule->media && !MediaListMatches(rule->media->queries, media)) break;
+          if (rule->media() && !MediaListMatches(rule->media()->queries, media)) break;
           if (!rule->supportsText().empty() && !SupportsText(rule->supportsText())) break;
           const std::string savedPath = layerPath;
           int id = layer;
@@ -6969,7 +6969,7 @@ bool MaySleep(const CssRule& rule) {
   uint32_t offset = 0;
   uint16_t length = 0;
   if (!rule.selectors.PreludeOf(offset, length)) return false;
-  if (rule.selectors.Shared().use_count() != 1 || (rule.quick_ && rule.quick_->compiled)) return false;
+  if (rule.selectors.HeldElsewhere() || (rule.quick_ && rule.quick_->compiled)) return false;
   return !HasStateIn(*rule.selectors);
 }
 

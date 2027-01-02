@@ -245,7 +245,7 @@ void RuleSet::Walk(const std::vector<css::CssRule*>& rules, const Place& place, 
         else if (place.scope >= 0) AddBare(*rule, place);
         break;
       case css::RuleKind::Media:
-        if (!rule->media || css::MediaListMatches(rule->media->queries, *media_)) Walk(rule->rules, place, layers);
+        if (!rule->media() || css::MediaListMatches(rule->media()->queries, *media_)) Walk(rule->rules, place, layers);
         break;
       case css::RuleKind::Supports:
         if (Supported(rule->supportsText().str())) Walk(rule->rules, place, layers);
@@ -270,7 +270,7 @@ void RuleSet::Walk(const std::vector<css::CssRule*>& rules, const Place& place, 
       case css::RuleKind::Import: {
         const css::CssStyleSheet* imported = rule->importedSheet();
         if (imported && imported->disabled) break;
-        if (rule->media && !css::MediaListMatches(rule->media->queries, *media_)) break;
+        if (rule->media() && !css::MediaListMatches(rule->media()->queries, *media_)) break;
         if (!rule->supportsText().empty() && !Supported(rule->supportsText().str())) break;
         Place inside = place;
         if (!rule->layerName().empty()) {

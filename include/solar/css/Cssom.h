@@ -280,30 +280,28 @@ struct CssRule : Quanta::DOMObject {
     RuleSelectors() = default;
     RuleSelectors(const RuleSelectors&) = delete;
     RuleSelectors& operator=(const RuleSelectors&) = delete;
-    ~RuleSelectors() { DropSleeping(); }
+    ~RuleSelectors() { Drop(); }
     RuleSelectors& operator=(std::shared_ptr<SelectorList> list) {
-      DropSleeping();
-      list_ = std::move(list);
+      Drop();
+      if (list) bits_ = reinterpret_cast<uintptr_t>(new std::shared_ptr<SelectorList>(std::move(list))) | kShared;
       return *this;
     }
-    explicit operator bool() const { return list_.get() != nullptr; }
+    explicit operator bool() const { return bits_ != 0; }
     // (These wake them.)
     SelectorList& operator*() const { return *get(); }
     SelectorList* operator->() const { return get(); }
     SelectorList* get() const {
       if (Asleep()) Wake();
-      return list_.get();
+      return (bits_ & kShared) ? HeldShared()->get() : reinterpret_cast<SelectorList*>(bits_);
     }
-    const std::shared_ptr<SelectorList>& Shared() const {
-      if (Asleep()) Wake();
-      return list_;
-    }
-    bool Asleep() const { return (reinterpret_cast<uintptr_t>(list_.get()) & 1) != 0; }
-    const SleepingSelectors* Sleeping() const {
-      return Asleep() ? reinterpret_cast<const SleepingSelectors*>(reinterpret_cast<uintptr_t>(list_.get()) & ~uintptr_t{1}) : nullptr;
-    }
+    // (Shared with the rules nested in it, whose & it stands for: held as a shared_ptr from then on.)
+    const std::shared_ptr<SelectorList>& Shared() const;
+    bool Asleep() const { return (bits_ & kAsleep) != 0; }
+    const SleepingSelectors* Sleeping() const { return Asleep() ? reinterpret_cast<const SleepingSelectors*>(bits_ & ~kTags) : nullptr; }
     // How many there are, without waking them.
-    size_t Count() const { return Asleep() ? Sleeping()->count : list_ ? list_->size() : 0; }
+    size_t Count() const { return Asleep() ? Sleeping()->count : bits_ ? get()->size() : 0; }
+    // Whether anything but the rule holds them.
+    bool HeldElsewhere() const { return (bits_ & kShared) && HeldShared()->use_count() != 1; }
     // They as they are, or parsed again into `scratch` and left asleep (for a look at all of a sheet's rules).
     const SelectorList& Peek(std::optional<SelectorList>& scratch) const;
     // Only while they are awake, held by nothing else, and the rule has its prelude.
@@ -315,9 +313,12 @@ struct CssRule : Quanta::DOMObject {
     bool PreludeOf(uint32_t& offset, uint16_t& length) const;
 
    private:
+    // Eight bytes (the rule is a cell of 112): the list the rule owns alone, a shared_ptr to it (kShared), or what they keep while they sleep (kAsleep).
+    static constexpr uintptr_t kAsleep = 1, kShared = 2, kTags = 3;
+    std::shared_ptr<SelectorList>* HeldShared() const { return reinterpret_cast<std::shared_ptr<SelectorList>*>(bits_ & ~kTags); }
+    void Drop();
     const CssRule* Owner() const;
-    void DropSleeping();
-    mutable std::shared_ptr<SelectorList> list_;
+    mutable uintptr_t bits_ = 0;
   };
   RuleSelectors selectors;
   // What a style rule needs of an element at the least, one key (an id, a class or a type) for each of its selectors: worked out when it is first looked at, and kept
@@ -394,11 +395,13 @@ struct CssRule : Quanta::DOMObject {
     std::unique_ptr<Vec> v_;
   };
   RuleChildren rules;
-  // Media rule, import rule: the media; import rule: the address and the sheet it brought in.
-  MediaList* media = nullptr;
+  // Media rule, import rule: the media (among the extras: a style rule has none).
+  MediaList* media() const { return extras_ ? extras_->media : nullptr; }
+  void SetMedia(MediaList* list) { ExtrasMut().media = list; }
   // What a few kinds of rule have and a style rule does not (the layer of an import or a layer rule, the conditions of an import, a supports rule and a container rule, the
   // bounds of a scope rule, the sheet an import brought in): made for the rule that has one.
   struct Extras {
+    MediaList* media = nullptr;  // see media()
     RareString layerName;       // import and layer rules: the layer, a layer statement: the names, comma-separated
     RareString supportsText;    // import rule's supports(), supports rule's condition, container rule's condition
     RareString containerName, containerQuery;  // a container rule: the name, and the condition, when there is one query

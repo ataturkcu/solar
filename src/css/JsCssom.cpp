@@ -599,15 +599,15 @@ Value RuleSetStyle(Context& ctx, Value t, qe::Args args, Value) {
 Value RuleMedia(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = This<CssRule>(ctx, t);
   if (!self) return qe::Undefined();
-  return self->media ? qe::FromObject(self->media) : qe::Null();
+  return self->media() ? qe::FromObject(self->media()) : qe::Null();
 }
 
 Value RuleSetMedia(Context& ctx, Value t, qe::Args args, Value) {
   CssRule* self = This<CssRule>(ctx, t);
-  if (!self || !self->media || !NeedArgs(ctx, args, 1, "set media")) return qe::Undefined();
+  if (!self || !self->media() || !NeedArgs(ctx, args, 1, "set media")) return qe::Undefined();
   const std::string text = args[0].is_null() ? "" : qe::ToWtf8(ctx, args[0]);
   if (qe::HasException(ctx)) return qe::Undefined();
-  self->media->SetText(text);
+  self->media()->SetText(text);
   return qe::Undefined();
 }
 
@@ -615,7 +615,7 @@ Value RuleConditionText(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = This<CssRule>(ctx, t);
   if (!self) return qe::Undefined();
   switch (self->kind) {
-    case RuleKind::Media: return qe::FromWtf8(ctx, self->media ? self->media->Text() : "");
+    case RuleKind::Media: return qe::FromWtf8(ctx, self->media() ? self->media()->Text() : "");
     case RuleKind::Supports: return qe::FromWtf8(ctx, self->supportsText());
     case RuleKind::Container: return qe::FromWtf8(ctx, self->prelude());
     default: return qe::Undefined();
