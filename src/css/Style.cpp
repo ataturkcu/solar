@@ -5726,7 +5726,7 @@ bool LonghandTextsOfStyle(const style::ComputedStyle& mine, const uint16_t* ids,
 }
 
 uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch) {
-  if (NewEngine() && InDocumentTree(element)) return structEpoch = DocumentEngine(element).EpochOf(element);
+  if (NewEngine() && InDocumentTree(element)) return structEpoch = DocumentEngine(element).CurrentEpochOf(element);
   StyleOf(element);
   const auto& entry = EntryOf(element);
   structEpoch = entry.structEpoch;
