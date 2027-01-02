@@ -406,6 +406,8 @@ struct CssRule : Quanta::DOMObject {
 
 // A rule taken out of its sheet or its parent rule: nothing holds it any more.
 void DetachRule(CssRule* rule);
+// The rules of the sheet (and of the sheets that import it) changed: see CssStyleSheet::rulesStamp.
+void TouchRules(CssStyleSheet* sheet);
 
 struct CssRuleList : Quanta::DOMObject {
   CssStyleSheet* ownerSheet = nullptr;
@@ -431,6 +433,13 @@ struct StyleSheetList : Quanta::DOMObject {
 };
 
 struct CssStyleSheet : Quanta::DOMObject {
+  // Another number each time its rules change (a rule put in or taken out, a selector or a block changed, the text parsed again, an import brought in), that no other sheet has had:
+  // what is worked out of the whole of its rules is kept with it while it is the same (see TouchRules).
+  uint64_t rulesStamp = NextRulesStamp();
+  static uint64_t NextRulesStamp() {
+    static uint64_t last = 0;
+    return ++last;
+  }
   Quanta::Context* context = nullptr;  // its realm's (a rule's block is made with it: see CssRule::RuleStyle)
   // The text the rules were parsed from: the blocks of its style rules are ranges of it until they are made (see DeclarationItems::SetPendingRange).
   std::shared_ptr<const std::string> source;

@@ -552,6 +552,7 @@ std::string CssDeclarations::Remove(Context& ctx, const std::string& propertyNam
 }
 
 void CssDeclarations::Changed(Context& ctx) {
+  if (parentRule) TouchRules(parentRule->parentSheet);
   items.Forget();
   if (ownerElement() && !updatingAttribute) {
     // The style attribute is an attribute of the element: the change of it is that element's alone.
@@ -1768,6 +1769,7 @@ void ParseSheetInto(Context& ctx, CssStyleSheet* sheet, std::shared_ptr<const st
     sheet->rules.push_back(rule);
   });
   sheet->NoteWrite();
+  TouchRules(sheet);
   // A sheet of hundreds of kilobytes had its text, tokens and syntax made and let go in the few seconds this took: what the allocator keeps of that for the next one (hundreds of megabytes
   // for YouTube's 4.5 MB, which it would not give back until it was asked to) is given back now.
   if (text.size() >= 256 * 1024) mi_collect(true);
@@ -1857,6 +1859,10 @@ void SetFontLoader(SheetLoader loader) { g_fontLoader = std::move(loader); }
 const SheetLoader& GetFontLoader() { return g_fontLoader ? g_fontLoader : g_sheetLoader; }
 
 std::string InsertRule(Context& ctx, CssStyleSheet* sheet, CssRule* parent, std::string_view text, uint32_t index, uint32_t& result) {
+  struct Touch {
+    CssStyleSheet* sheet;
+    ~Touch() { TouchRules(sheet); }
+  } touch{sheet};
   std::vector<CssRule*>& list = parent ? parent->rules.Mut() : sheet->rules;
   if (index > list.size()) return "IndexSizeError";
   std::string error;
@@ -1893,12 +1899,20 @@ std::string CssRule::SelectorTextOf() const {
   return selectorText().str();
 }
 
+void TouchRules(CssStyleSheet* sheet) {
+  for (int depth = 0; sheet && depth < 64; sheet = sheet->parentSheet, ++depth) sheet->rulesStamp = CssStyleSheet::NextRulesStamp();
+}
+
 void DetachRule(CssRule* rule) {
   rule->parentRule = nullptr;
   ForgetSheet(rule);
 }
 
 std::string DeleteRule(Context&, CssStyleSheet* sheet, CssRule* parent, uint32_t index) {
+  struct Touch {
+    CssStyleSheet* sheet;
+    ~Touch() { TouchRules(sheet); }
+  } touch{sheet};
   std::vector<CssRule*>& list = parent ? parent->rules.Mut() : sheet->rules;
   if (index >= list.size()) return "IndexSizeError";
   // A namespace rule cannot be removed while rules other than imports and namespaces follow it.
@@ -2024,6 +2038,7 @@ void ProcessImports(Context& ctx, CssStyleSheet* sheet, const SheetLoader& load,
     ParseSheetInto(ctx, imported, *text);
     rule->ExtrasMut().importedSheet = imported;
     rule->NoteWrite();
+    TouchRules(sheet);
     ProcessImports(ctx, imported, load, depth + 1);
   }
 }

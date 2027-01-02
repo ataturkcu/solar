@@ -1497,6 +1497,21 @@ struct ShareFeatures {
 };
 ShareFeatures g_shareFeatures;
 
+// What the rules of one sheet say of the places of elements (see NotePositionKeysOfRules and the two after it), added to what others say.
+void MergePlaceKeys(ShareFeatures& into, const ShareFeatures& from) {
+  into.positionKeys.insert(from.positionKeys.begin(), from.positionKeys.end());
+  into.positionSelectors.insert(into.positionSelectors.end(), from.positionSelectors.begin(), from.positionSelectors.end());
+  into.positionAny = into.positionAny || from.positionAny;
+  into.structureKeys.insert(from.structureKeys.begin(), from.structureKeys.end());
+  into.structureSelectors.insert(into.structureSelectors.end(), from.structureSelectors.begin(), from.structureSelectors.end());
+  into.structureParentKeys.insert(from.structureParentKeys.begin(), from.structureParentKeys.end());
+  into.structureAncestorKeys.insert(from.structureAncestorKeys.begin(), from.structureAncestorKeys.end());
+  into.structureAny = into.structureAny || from.structureAny;
+  into.aboveKeys.insert(from.aboveKeys.begin(), from.aboveKeys.end());
+  into.aboveSelectors.insert(into.aboveSelectors.end(), from.aboveSelectors.begin(), from.aboveSelectors.end());
+  into.aboveAny = into.aboveAny || from.aboveAny;
+}
+
 // Whether a selector of the document or of the user agent that asks of the tree around an element can be for it.
 bool ElementAsksStructure(const dom::Element* element) {
   if (g_shareFeatures.structureAny) return true;
@@ -1924,6 +1939,22 @@ void CollectRuleKeys(const std::vector<CssRule*>& rules, AncestorKeys& out, int 
 
 uint64_t SheetsSignature(const std::vector<CssStyleSheet*>& sheets);
 
+// What is worked out of the whole of a sheet's rules, kept with the sheet while its rules are the same (its rulesStamp): a page that adds one style element after another
+// had every rule of every sheet looked at again for each, and the rules of a sheet that is not parsed yet into its selectors (see CssRule) are not made for it.
+template <class T>
+struct SheetDigests {
+  std::unordered_map<const CssStyleSheet*, std::pair<uint64_t, T>> kept;
+  template <class Make>
+  const T& Of(const CssStyleSheet* sheet, Make&& make) {
+    auto found = kept.find(sheet);
+    if (found != kept.end() && found->second.first == sheet->rulesStamp) return found->second.second;
+    if (kept.size() > 1024) kept.clear();
+    T made;
+    make(made);
+    return kept.insert_or_assign(sheet, std::make_pair(sheet->rulesStamp, std::move(made))).first->second.second;
+  }
+};
+
 void MergeKeys(AncestorKeys& into, const AncestorKeys& from) {
   into.everything = into.everything || from.everything;
   for (const auto& [key, subject] : from.subjects) {
@@ -1948,8 +1979,9 @@ const AncestorKeys& AncestorKeysOf(dom::Document* document) {
   if (forDocument != document || forVersion != version) {
     all = AncestorKeys();
     MergeKeys(all, ua);
+    static SheetDigests<AncestorKeys> digests;
     for (const CssStyleSheet* sheet : *sheets) {
-      if (!sheet->disabled) CollectRuleKeys(sheet->rules, all, 0);
+      if (!sheet->disabled) MergeKeys(all, digests.Of(sheet, [&](AncestorKeys& keys) { CollectRuleKeys(sheet->rules, keys, 0); }));
     }
     forDocument = document;
     forVersion = version;
@@ -5225,6 +5257,19 @@ struct SelectorFeatures {
 
 void ScanComplex(const ComplexSelector& selector, SelectorFeatures& f, bool inAncestor = false, const CompoundSelector* owner = nullptr);
 
+void MergeFeatures(SelectorFeatures& into, const SelectorFeatures& from) {
+  into.dynamic = into.dynamic || from.dynamic;
+  into.has = into.has || from.has;
+  into.structural = into.structural || from.structural;
+  into.sibling = into.sibling || from.sibling;
+  into.stateAncestor = into.stateAncestor || from.stateAncestor;
+  into.stateCompounds.insert(into.stateCompounds.end(), from.stateCompounds.begin(), from.stateCompounds.end());
+  into.stateUnknown = into.stateUnknown || from.stateUnknown;
+  into.nth = into.nth || from.nth;
+  into.language = into.language || from.language;
+  into.attributes.insert(from.attributes.begin(), from.attributes.end());
+}
+
 void ScanList(const SelectorList& list, SelectorFeatures& f, bool inAncestor = false, const CompoundSelector* owner = nullptr) {
   for (const ComplexSelector& s : list) ScanComplex(s, f, inAncestor, owner);
 }
@@ -5707,16 +5752,22 @@ StyleReuse StyleReuseFor(dom::Document* document) {
   }
   SelectorFeatures f = incremental ? entry.features : SelectorFeatures();
   const std::vector<const CssStyleSheet*> looked = incremental ? extra : std::vector<const CssStyleSheet*>(sheets.begin(), sheets.end());
-  for (const CssStyleSheet* sheet : looked) ScanRules(sheet->rules, f, 0);
+  static SheetDigests<SelectorFeatures> featureDigests;
+  for (const CssStyleSheet* sheet : looked) MergeFeatures(f, featureDigests.Of(sheet, [&](SelectorFeatures& made) { ScanRules(sheet->rules, made, 0); }));
   {
     ShareFeatures share = incremental ? g_shareFeatures : ShareFeatures();
     share.nth = f.nth || ua.nth;
     share.language = f.language || ua.language;
     share.attributes = f.attributes;
     share.attributes.insert(ua.attributes.begin(), ua.attributes.end());
-    for (const CssStyleSheet* sheet : looked) NotePositionKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, share, 0);
-    for (const CssStyleSheet* sheet : looked) NoteStructureKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, share, 0);
-    for (const CssStyleSheet* sheet : looked) NoteAboveKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, share, 0);
+    static SheetDigests<ShareFeatures> shareDigests;
+    for (const CssStyleSheet* sheet : looked) {
+      MergePlaceKeys(share, shareDigests.Of(sheet, [&](ShareFeatures& made) {
+        NotePositionKeysOfRules(sheet->rules, made, 0);
+        NoteStructureKeysOfRules(sheet->rules, made, 0);
+        NoteAboveKeysOfRules(sheet->rules, made, 0);
+      }));
+    }
     if (!incremental) {
       for (const UserAgentRule& rule : UserAgentRules()) for (const ComplexSelector& selector : rule.selectors) NoteAboveKeys(selector, false, share);
       for (const UserAgentRule& rule : UserAgentRules()) NoteStructureKeys(rule.selectors, share);
@@ -5768,6 +5819,11 @@ void NotePseudoNamesOfRules(const std::vector<CssRule*>& rules, std::unordered_s
     NotePseudoNamesOfRules(rule->rules, names, depth + 1);
     if (rule->importedSheet()) NotePseudoNamesOfRules(rule->importedSheet()->rules, names, depth + 1);
   }
+}
+
+SheetDigests<std::unordered_set<std::string>>& PseudoNamesDigests() {
+  static SheetDigests<std::unordered_set<std::string>> digests;
+  return digests;
 }
 
 // The keys (id, class, type) of the elements that the rules for each pseudo-element are for; or that they could be for any element (a selector with no key).
@@ -5870,7 +5926,15 @@ bool PseudoMayHaveRulesFor(dom::Element* element, const std::string& pseudo, dom
   auto found = cache.find(tree);
   if (found == cache.end() || found->second.first != version) {
     std::unordered_map<std::string, PseudoKeys> keys;
-    for (CssStyleSheet* sheet : SheetsOfTree(tree, element->nodeDocument->context)) NotePseudoKeysOfRules(sheet->rules, keys, 0);
+    static SheetDigests<std::unordered_map<std::string, PseudoKeys>> digests;
+    for (CssStyleSheet* sheet : SheetsOfTree(tree, element->nodeDocument->context)) {
+      for (const auto& [name, of] : digests.Of(sheet, [&](std::unordered_map<std::string, PseudoKeys>& made) { NotePseudoKeysOfRules(sheet->rules, made, 0); })) {
+        PseudoKeys& into = keys[name];
+        into.keys.insert(of.keys.begin(), of.keys.end());
+        into.matchers.insert(into.matchers.end(), of.matchers.begin(), of.matchers.end());
+        into.any = into.any || of.any;
+      }
+    }
     if (cache.size() > 64) cache.clear();
     found = cache.insert_or_assign(tree, std::make_pair(version, std::move(keys))).first;
   }
@@ -5924,7 +5988,10 @@ bool PseudoNameMayHaveRules(dom::Element* element, const std::string& pseudo) {
   auto found = cache.find(tree);
   if (found == cache.end() || found->second.first != version) {
     std::unordered_set<std::string> names;
-    for (CssStyleSheet* sheet : SheetsOfTree(tree, element->nodeDocument->context)) NotePseudoNamesOfRules(sheet->rules, names, 0);
+    for (CssStyleSheet* sheet : SheetsOfTree(tree, element->nodeDocument->context)) {
+      const std::unordered_set<std::string>& of = PseudoNamesDigests().Of(sheet, [&](std::unordered_set<std::string>& made) { NotePseudoNamesOfRules(sheet->rules, made, 0); });
+      names.insert(of.begin(), of.end());
+    }
     if (cache.size() > 64) cache.clear();
     found = cache.insert_or_assign(tree, std::make_pair(version, std::move(names))).first;
   }
@@ -6068,7 +6135,10 @@ bool AuthorSheetsHavePseudoElements(dom::Document* document) {
     keptNames.clear();
     extra = sheets;
   }
-  for (CssStyleSheet* sheet : extra) NotePseudoNamesOfRules(sheet->rules, keptNames, 0);
+  for (CssStyleSheet* sheet : extra) {
+    const std::unordered_set<std::string>& of = PseudoNamesDigests().Of(sheet, [&](std::unordered_set<std::string>& made) { NotePseudoNamesOfRules(sheet->rules, made, 0); });
+    keptNames.insert(of.begin(), of.end());
+  }
   keptList = sheets;
   keptDocument = document;
   keptAuthor = g_authorVersion;
