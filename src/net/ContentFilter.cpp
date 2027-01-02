@@ -419,14 +419,28 @@ void CosmeticFilter::ParseLine(std::string_view line, bool keepSpecific) {
   }
   if (rule.include.empty()) {
     if (!rule.exclude.empty()) return;
-    if (rule.selector[0] == '#' && IsSimpleName(rule.selector.substr(1))) ids_.insert(text.substr(1));
-    else if (rule.selector[0] == '.' && IsSimpleName(rule.selector.substr(1))) classes_.insert(text.substr(1));
+    // (A list that stays has the name itself: see AddStaticList.)
+    if (rule.selector[0] == '#' && IsSimpleName(rule.selector.substr(1))) ids_.insert(keepSpecific ? Keep(rule.selector.substr(1)) : rule.selector.substr(1));
+    else if (rule.selector[0] == '.' && IsSimpleName(rule.selector.substr(1))) classes_.insert(keepSpecific ? Keep(rule.selector.substr(1)) : rule.selector.substr(1));
     else if (EndsWithClassOrId(rule.selector)) genericSelectors_.push_back(text);
     return;
   }
   ++specificCount_;
   if (!keepSpecific) return;
   for (const std::string& domain : rule.include) byDomain_[domain].push_back({text, rule.exclude});
+}
+
+std::string_view CosmeticFilter::Keep(std::string_view text) {
+  constexpr size_t kChunk = 16 << 10;
+  if (text_.empty() || textUsed_ + text.size() > textSize_) {
+    textSize_ = std::max(kChunk, text.size());
+    text_.push_back(std::make_unique<char[]>(textSize_));
+    textUsed_ = 0;
+  }
+  char* at = text_.back().get() + textUsed_;
+  std::copy(text.begin(), text.end(), at);
+  textUsed_ += text.size();
+  return {at, text.size()};
 }
 
 void CosmeticFilter::SpecificFor(const std::string& host, std::vector<std::string>& out) const {

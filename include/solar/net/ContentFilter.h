@@ -127,7 +127,11 @@ class CosmeticFilter {
   void SpecificFor(const std::string& host, std::vector<std::string>& out) const;
   std::vector<std::string_view> staticLists_;
 
-  std::unordered_set<std::string> ids_, classes_;
+  // (The names are read in the list that stays, or among the copies of one that does not: tens of thousands of strings were two and a half megabytes of the page's process.)
+  std::unordered_set<std::string_view> ids_, classes_;
+  std::string_view Keep(std::string_view text);
+  std::vector<std::unique_ptr<char[]>> text_;
+  size_t textUsed_ = 0, textSize_ = 0;
   std::vector<std::string> genericSelectors_;
   std::unordered_map<std::string, std::vector<Specific>> byDomain_;
   std::vector<Exception> exceptions_;
