@@ -11,6 +11,7 @@
 #include "solar/net/WebSocket.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -339,6 +340,12 @@ struct Exchange : Http1ResponseParser::Sink, Http2Stream {
         if (impl.cache->Storable(sentFields, h, mode)) {
           collecting = true;
           collected.clear();
+          // (Where the length is told, as it came: the body is gathered into as much room as it takes, and not into room that doubled as it grew.)
+          if (const auto length = h.Header("content-length")) {
+            size_t n = 0;
+            const auto [end, error] = std::from_chars(length->data(), length->data() + length->size(), n);
+            if (error == std::errc() && end == length->data() + length->size() && n > 0 && n <= impl.cache->maxEntryBytes()) collected.reserve(n);
+          }
         } else if (mode != CacheMode::NoStore) {
           impl.cache->Remove(cacheKey, sentFields);  // what it replaces is not to be served again
         }
