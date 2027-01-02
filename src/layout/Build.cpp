@@ -292,6 +292,8 @@ std::shared_ptr<const BoxStyle> AnonymousStyle(const std::shared_ptr<const BoxSt
 
 namespace {
 
+void Collect(Tree& tree, Box& box, uint64_t serial);
+
 bool IsHtmlSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'; }
 
 bool OnlyCollapsibleSpace(const Box& text) {
@@ -753,6 +755,11 @@ class Builder {
       saved.element->layoutLang = saved.lang;
     }
     planned_.clear();
+    // (What KeepParent made apart and the build did not come to: kept with what is let go of, as a box taken from the tree before may be among it.)
+    for (auto& [element, boxes] : prebuilt_) {
+      for (std::unique_ptr<Box>& box : boxes) lc_.tree.detached.push_back(std::move(box));
+    }
+    prebuilt_.clear();
     if (getenv("SOLAR_LAYOUT_DEBUG")) std::fprintf(stderr, "  build: visited %ld, style made again for %ld, boxes reused %ld (restyled where they are %ld)\n", g_visited, g_recomputed, g_reused, g_restyled);
     Normalize(*initial);
     ApplyFirstLetters(lc_, *initial);
@@ -1085,7 +1092,8 @@ class Builder {
   }
 
   // (For a restyle, what is asked is that the nodes are what they were: their styles being others is what it is for, and working them out counts as a change of them.)
-  Box* FindOld(const Box& parent, dom::Element* element, bool restyle = false) {
+  // (`children`: what is asked of a box KeepParent keeps, whose children it looks at itself, one by one: neither that the nodes under it are what they were.)
+  Box* FindOld(const Box& parent, dom::Element* element, bool restyle = false, bool children = false) {
     if (!canReuse_ || (!restyle && element->subtreeBuilt != element->VersionsInView().subtree)) return Lost(1, element);
     if (element->IsHtml("html") || element->IsHtml("body")) return nullptr;  // (the viewport takes its overflow from them)
     switch (parent.style->display) {
@@ -1095,7 +1103,7 @@ class Builder {
     const auto found = lc_.tree.boxesOf.find(element);
     if (found == lc_.tree.boxesOf.end() || found->second.size() != 1) return Lost(found == lc_.tree.boxesOf.end() ? 2 : 3, element);
     Box* old = found->second[0];
-    if (restyle && old->selectorBuilt != element->VersionsInView().selectorSubtree) return Lost(8, element);
+    if (restyle && !children && old->selectorBuilt != element->VersionsInView().selectorSubtree) return Lost(8, element);
     if (old->volatileSubtree || old->node != element || !old->parent || old->kind == Box::Kind::LineBreak) return Lost(old->volatileSubtree ? 4 : !old->parent ? 5 : 6, element);
     // (A box taken out of the flow is taken over only where it is placed from what it is placed by alone: not with anchors, nor where PlacedFromInputsAlone says no.)
     if (old->style->IsOutOfFlow() && (NeedsAnchors(*old->style) || !PlacedFromInputsAlone(*old))) return nullptr;
@@ -1134,13 +1142,30 @@ class Builder {
   std::unique_ptr<Box>* SlotOf(Box* old) {
     // (The boxes of a parent are taken over in their order, mostly: the one after the last found is looked at before the map of where each is. For the rows of a
     // table of 5000, the map was made and asked for each at every change of one of them.)
+    // (One place for each of the last few parents: the boxes under a row that is made again are taken between two rows.)
+    SlotCursor* cursor = nullptr;
     if (old->parent) {
+      for (SlotCursor& each : slotCursors_) {
+        if (each.parent == old->parent) cursor = &each;
+      }
       auto& children = old->parent->children;
-      const size_t next = old->parent == slotParent_ ? slotIndex_ + 1 : 0;
+      const size_t next = cursor ? cursor->index + 1 : 0;
       if (next < children.size() && children[next].get() == old) {
-        slotParent_ = old->parent;
-        slotIndex_ = next;
+        if (!cursor) cursor = &slotCursors_[slotCursorNext_++ % kSlotCursors];
+        *cursor = {old->parent, next, cursor->parent == old->parent ? cursor->misses : 0u};
         return &children[next];
+      }
+    }
+    // (Looked for among the children the first few times it is not the one after the last: a map of the 5000 children of a parent for the one row of them that
+    // a restyle in place takes was most of a step.)
+    if (old->parent && (!cursor || cursor->misses < kSlotScans) && !slots_.count(old)) {
+      auto& children = old->parent->children;
+      for (size_t i = 0; i < children.size(); ++i) {
+        if (children[i].get() != old) continue;
+        const uint32_t misses = cursor ? cursor->misses + 1 : 1;
+        if (!cursor) cursor = &slotCursors_[slotCursorNext_++ % kSlotCursors];
+        *cursor = {old->parent, i, misses};
+        return &children[i];
       }
     }
     auto slot = slots_.find(old);
@@ -1149,12 +1174,20 @@ class Builder {
       slot = slots_.find(old);
     }
     if (slot == slots_.end() || !*slot->second) return nullptr;
-    slotParent_ = old->parent;
-    slotIndex_ = static_cast<size_t>(slot->second - old->parent->children.data());
+    const uint32_t misses = cursor ? cursor->misses : 0;
+    if (!cursor) cursor = &slotCursors_[slotCursorNext_++ % kSlotCursors];
+    *cursor = {old->parent, static_cast<size_t>(slot->second - old->parent->children.data()), misses};
     return slot->second;
   }
-  const Box* slotParent_ = nullptr;  // the parent of the box SlotOf found last, and where it was among its children
-  size_t slotIndex_ = 0;
+  struct SlotCursor {
+    const Box* parent = nullptr;  // a parent of boxes SlotOf found, and where the last of them was among its children
+    size_t index = 0;
+    uint32_t misses = 0;  // how many were found by looking through its children
+  };
+  static constexpr uint32_t kSlotScans = 8;
+  static constexpr size_t kSlotCursors = 4;
+  SlotCursor slotCursors_[kSlotCursors];
+  size_t slotCursorNext_ = 0;
 
   std::unique_ptr<Box> TakeBox(Box* old) {
     std::unique_ptr<Box>* slot = SlotOf(old);
@@ -1367,6 +1400,21 @@ class Builder {
     }
     return found == to - from;
   }
+  // Whether what changed of the element's attributes is its class or its style attribute alone, and it has no generated boxes of its own, nor could have: what
+  // is restyled in place for them. (A data-* attribute read by attr() in the content of a ::before is text of a box, not style, and a class can give the element a
+  // ::before it had not: those are made as ever.)
+  static bool OwnClassOrStyleOnly(dom::Element* element, uint32_t from, uint32_t to) {
+    if (to < from || to - from > 12) return false;
+    uint32_t found = 0;
+    for (const dom::Element::AttrChange& change : element->AttrLog()) {
+      if (change.version <= from || change.version > to) continue;
+      ++found;
+      if (change.name != "class" && change.name != "style") return false;
+    }
+    if (found != to - from) return false;
+    static const std::string before = "before", after = "after", marker = "marker";
+    return !css::HasPseudoStyle(element, before) && !css::HasPseudoStyle(element, after) && !css::HasPseudoStyle(element, marker);
+  }
   std::unordered_map<const Box*, std::pair<const Box*, uint32_t>> takenFrom_;
   std::unordered_set<const Box*> takenToLayOut_;
   std::unordered_set<const dom::Node*> attrTouched_;
@@ -1506,8 +1554,10 @@ class Builder {
       plan.boxed.push_back(element);
       elementOfBox = element;
     } else if (box.anonymous && box.parent && box.parent->style) {
-      now = fromChain();
-      if (!now && parentNow && AnonymousStyle(box.parent->style, box.style->display).get() == box.style.get()) now = AnonymousStyle(parentNow, box.style->display);
+      // (The anonymous style of its parent first: a style is shared by all that have the same, and an element's style before, plain, was found to be the one of an
+      // anonymous block under another, which then took the background the element was given.)
+      if (parentNow && AnonymousStyle(box.parent->style, box.style->display).get() == box.style.get()) now = AnonymousStyle(parentNow, box.style->display);
+      else now = fromChain();
     }
     if (!now) return Refused(5, box);
     if (now != box.style) {
@@ -1537,7 +1587,11 @@ class Builder {
   bool RestyleInPlace(Box& parent, dom::Element* element, const std::shared_ptr<const BoxStyle>& before, const dom::Element::LayoutStamp& stampBefore,
                       const std::shared_ptr<const BoxStyle>& now) {
     static const bool debug = std::getenv("SOLAR_RESTYLE_DEBUG") != nullptr;
-    if (!restyleAllowed_ || !before || !SameInputs(stampBefore, element->layoutStamp)) {
+    // (Attributes that layout reads only through the style, the class among them, are no reason: the style is what is compared.)
+    dom::Element::LayoutStamp stampNow = element->layoutStamp;
+    static const bool ownOff = std::getenv("SOLAR_RESTYLE_OWN_ATTRIBUTES_OFF") != nullptr;
+    if (!ownOff && stampBefore.attr != stampNow.attr && OwnClassOrStyleOnly(element, stampBefore.attr, stampNow.attr)) stampNow.attr = stampBefore.attr;
+    if (!restyleAllowed_ || !before || !SameInputs(stampBefore, stampNow)) {
       if (debug && restyleAllowed_ && before) {
         const auto& a = stampBefore; const auto& b = element->layoutStamp;
         std::fprintf(stderr, "restyle inputs <%s>: parent %d env %d author %d attr %d anim %d children %d pchildren %d pchildattr %d\n", element->localName.c_str(), a.parent != b.parent, a.environment != b.environment,
@@ -1546,13 +1600,30 @@ class Builder {
       return false;
     }
     Box* old = FindOld(parent, element, true);
+    bool ownAttributes = false;
+    // (Nor are those attributes a change of the nodes it was made of, where nothing else under it changed: each change of an attribute counts once among the
+    // changes of the nodes of the subtree, and here there are as many of those as of its attributes.)
+    if (!old && stampBefore.attr != element->layoutStamp.attr && stampNow.attr == stampBefore.attr) {
+      if (Box* candidate = FindOld(parent, element, true, true); candidate && std::none_of(candidate->children.begin(), candidate->children.end(), [](const std::unique_ptr<Box>& c) { return c && (!c->pseudo.empty() || c->outsideMarker); })) {
+        const uint32_t nodeChanges = element->VersionsInView().selectorSubtree - candidate->selectorBuilt;
+        if (debug) std::fprintf(stderr, "restyle own attributes <%s>: node changes %u, attribute changes %u\n", element->localName.c_str(), nodeChanges, element->layoutStamp.attr - stampBefore.attr);
+        if (nodeChanges == element->layoutStamp.attr - stampBefore.attr) {
+          old = candidate;
+          ownAttributes = true;
+        }
+      }
+    }
     if (!old || !SlotOf(old)) {
       if (debug) std::fprintf(stderr, "restyle no old box <%s>: %d\n", element->localName.c_str(), old != nullptr);
       return false;
     }
     RestylePlan plan;
     plan.elements.emplace(element, std::make_pair(before, now));
-    if (!PlanRestyle(plan, *old, nullptr, element)) {
+    // (Where its own attributes changed, only a change of what is drawn is made here: what is laid out again for them is made as ever, and compared by Grafting.
+    // Laid out again where it stands, floats and boxes out of the flow around it were found placed as before.)
+    const bool ownChange = stampBefore.attr != element->layoutStamp.attr;
+    const auto relays = [&] { return !plan.relaid.empty() || !plan.removed.empty() || !plan.inserted.empty() || !plan.shownAgain.empty(); };
+    if (!PlanRestyle(plan, *old, nullptr, element) || (ownChange && relays())) {
       // (The styles worked out are kept: the boxes are made as ever, and StyleFor gives each what it found the first time, its style before with it.)
       for (RestyleSaved& saved : plan.saved) {
         if (saved.made) planned_.emplace(saved.element, std::move(saved));
@@ -1636,9 +1707,195 @@ class Builder {
     for (dom::Element* e : plan.fromPlanned) planned_.erase(e);
     // (Their styles were made again on the way, which counts as a change under those above them: the boxes are of what they are now.)
     for (dom::Element* e : plan.boxed) e->subtreeBuilt = e->VersionsInView().subtree;
+    // (The changes of the nodes its box is of were its own attributes, which the box is restyled for: it is of the nodes as they are.)
+    if (ownAttributes) old->selectorBuilt = element->VersionsInView().selectorSubtree;
     parent.AddChild(TakeBox(old));
     return true;
   }
+
+  // Whether the element's style, as StyleFor would find it now, is the one its box was made with (what StyleFor asks, without writing anything down).
+  bool StampCurrent(dom::Element* element, bool inDocumentTree) {
+    if (!reuse_.allowed || langBelow_ || dirtyBelow_ || !element->layoutStyle || (!planned_.empty() && planned_.count(element))) return false;
+    const dom::Node* parent = dom::ParentOf(element);
+    const dom::Element* parentElement = parent && parent->IsElement() ? static_cast<const dom::Element*>(parent) : nullptr;
+    const dom::Element::LayoutStamp& have = element->layoutStamp;
+    const dom::Element::Versions ev = element->VersionsInView();
+    const dom::Element::Versions pv = parentElement ? parentElement->VersionsInView() : dom::Element::Versions();
+    if (have.author != static_cast<uint32_t>(css::LayoutSheetsVersion()) || have.environment != environmentKey_ || have.parent != parent || have.attr != ev.attr || have.anim != ev.anim ||
+        have.children != (reuse_.structural ? ev.children : 0) || have.parentChildren != (reuse_.structural && parentElement ? pv.children : 0) ||
+        have.parentChildAttr != (reuse_.sibling && parentElement ? pv.childAttr : 0))
+      return false;
+    uint64_t structEpoch = 0;
+    return have.epoch == static_cast<uint32_t>(css::StyleEpochsOf(element, structEpoch, inDocumentTree));
+  }
+
+  // The box the element had, kept where it is with the boxes of its children that are as they were, the few children that changed made again apart and put in
+  // the places of theirs. For an element whose subtree changed while its own style did not: its box was made anew, and each of its children's boxes taken over
+  // one by one, the 5000 rows of a table for the class of one of them. Only where the boxes of the children are, one for one, those of its element children
+  // (no text, no generated box, no marker, no anonymous box), and what is made for a child changed is one box of the same kind. What is made apart and then
+  // found not to fit is not made again: BuildElement takes it from prebuilt_. SOLAR_NO_KEEP_PARENT=1 makes the element's box anew as before.
+  bool KeepParent(Box& parent, dom::Element* element, const std::shared_ptr<const BoxStyle>& style) {
+    static const bool off = std::getenv("SOLAR_NO_KEEP_PARENT") != nullptr;
+    static const bool debug = std::getenv("SOLAR_KEEP_PARENT_DEBUG") != nullptr;
+    constexpr size_t kFewestChildren = 16, kMostChanged = 16;
+    if (off || !canReuse_ || solar::css::g_firstLetterSeen || solar::css::g_firstLineSeen) return false;
+    Box* old = FindOld(parent, element, true, true);
+    if (!old || old->style != style || old->kind != Box::Kind::Block || old->anonymous || old->replaced || old->formControl || !old->pseudo.empty() || old->outsideMarker ||
+        old->volatileSubtree || old->children.size() < kFewestChildren)
+      return false;
+    const auto refused = [&](const char* why) {
+      if (debug) std::fprintf(stderr, "keep parent refused <%s>: %s\n", element->localName.c_str(), why);
+      return false;
+    };
+    // (What the build of the whole tree does to the boxes made among the children — wraps them, blockifies them, gives a row what a row needs — is done here to
+    // what is made apart, as the element's box would have it: for a container of blocks, of items, or of rows. A table makes boxes of its own around what is in
+    // it, and a list item has its marker: those are made anew.)
+    const Display containerDisplay = old->style->display;
+    const bool rowGroup = containerDisplay == Display::TableRowGroup || containerDisplay == Display::TableHeaderGroup || containerDisplay == Display::TableFooterGroup;
+    switch (containerDisplay) {
+      case Display::Block: case Display::InlineBlock: case Display::FlowRoot: case Display::InlineFlowRoot: case Display::Flex: case Display::InlineFlex:
+      case Display::Grid: case Display::InlineGrid: case Display::TableCell: case Display::TableCaption: case Display::TableRowGroup: case Display::TableHeaderGroup:
+      case Display::TableFooterGroup:
+        break;
+      default:
+        return refused("kind of container");
+    }
+    std::vector<std::pair<size_t, dom::Element*>> changed;
+    size_t at = 0;
+    const bool inDocumentTree = css::InDocumentTreeOf(element);  // (its children's is its own)
+    for (dom::Node* node = dom::FirstChildOf(element); node; node = dom::NextSiblingOf(node)) {
+      if (!node->IsElement()) {
+        if ((node->nodeType == dom::NodeType::Text || node->nodeType == dom::NodeType::CdataSection) && !static_cast<dom::CharacterData*>(node)->Data().empty()) return refused("text");
+        continue;
+      }
+      dom::Element* child = static_cast<dom::Element*>(node);
+      const Box* box = at < old->children.size() ? old->children[at].get() : nullptr;
+      if (!box || box->node != child || box->anonymous || !box->pseudo.empty() || box->outsideMarker || box->volatileSubtree) return refused("children");
+      if (child->subtreeBuilt != child->VersionsInView().subtree || !StampCurrent(child, inDocumentTree)) {
+        if (changed.size() == kMostChanged) return refused("many changed");
+        changed.push_back({at, child});
+      }
+      ++at;
+    }
+    if (at != old->children.size()) return refused("count");
+    if (changed.empty()) return refused("none changed");
+    // (Each made apart, in a box as the element's: what is made for it is what the build of the element's box would have made.)
+    std::vector<std::unique_ptr<Box>> made;
+    bool fits = true;
+    for (const auto& [index, child] : changed) {
+      const Box* before = old->children[index].get();  // (null where a restyle in place took it, and gave it back restyled)
+      const Display display = before ? before->style->display : Display::None;
+      const bool inlineLevel = before && before->inlineLevel;
+      const Box::Kind kind = before ? before->kind : Box::Kind::Block;
+      const bool outOfFlow = before && before->style->IsOutOfFlow(), floating = before && before->style->IsFloating();
+      Box scratch;
+      scratch.kind = Box::Kind::Block;
+      scratch.style = old->style;
+      scratch.node = element;
+      // (What depends on the elements before it, a counter or a quote, is not made out of their order: what was made is let go of, and what it changed set back.)
+      const int quotes = quoteDepth_;
+      const uint64_t volatileBefore = volatileEvents_, listBefore = listEvents_;
+      std::map<std::string, std::vector<int>> countersBefore = counters_;
+      BuildElement(scratch, child);
+      if (quoteDepth_ != quotes || volatileEvents_ != volatileBefore || listEvents_ != listBefore || counters_ != countersBefore) {
+        quoteDepth_ = quotes;
+        volatileEvents_ = volatileBefore;
+        listEvents_ = listBefore;
+        counters_ = std::move(countersBefore);
+        for (auto& b : scratch.children) {
+          Forget(*b);
+          lc_.tree.detached.push_back(std::move(b));
+        }
+        scratch.children.clear();
+        // (Nor is the box it had taken over again: boxes under it may be among what was let go of.)
+        if (const std::unique_ptr<Box>& had = old->children[index]) Forget(*had);
+        fits = false;
+        continue;
+      }
+      const auto one = [&](const Box& b) {
+        return b.node == child && !b.anonymous && b.pseudo.empty() && !b.outsideMarker && !b.volatileSubtree && b.kind == kind && b.inlineLevel == inlineLevel &&
+               b.style->display == display && b.style->IsOutOfFlow() == outOfFlow && b.style->IsFloating() == floating;
+      };
+      if (fits && before && scratch.children.size() == 1 && one(*scratch.children[0])) {
+        if (rowGroup) {
+          // (A row of cells only, as NormalizeTable leaves one: what is in each cell is normalized as the cell's. A row with anything else has a cell made for it.)
+          // (The row that was there, restyled where it is, is as it was normalized.)
+          Box& row = *scratch.children[0];
+          bool cells = Reused(row) || row.style->display == Display::TableRow;
+          if (!Reused(row)) {
+            for (const auto& cell : row.children) {
+              cells = cells && cell && !cell->anonymous && cell->pseudo.empty() && cell->kind == Box::Kind::Block && cell->style->display == Display::TableCell;
+            }
+            if (cells) {
+              for (auto& cell : row.children) Normalize(*cell);
+            }
+          }
+          fits = cells;
+        } else {
+          Normalize(scratch);
+          if (!(scratch.children.size() == 1 && one(*scratch.children[0]))) fits = false;
+        }
+      } else {
+        fits = false;
+      }
+      if (fits) {
+        made.push_back(std::move(scratch.children[0]));
+      } else {
+        std::vector<std::unique_ptr<Box>>& kept = prebuilt_[child];
+        for (auto& b : scratch.children) kept.push_back(std::move(b));
+      }
+      scratch.children.clear();
+    }
+    if (!fits) {
+      // (What fitted is made already too: the build of the element's box takes it as it is.)
+      for (size_t i = 0; i < made.size(); ++i) prebuilt_[changed[i].second].push_back(std::move(made[i]));
+      return refused("made another kind of box");
+    }
+    // (A child's box restyled where it is, with nothing in it to lay out again, leaves the element's as it was laid out: the color of a row.)
+    bool relay = false;
+    for (const std::unique_ptr<Box>& box : made) relay = relay || !Reused(*box) || takenToLayOut_.count(box.get());
+    for (size_t i = 0; i < changed.size(); ++i) {
+      std::unique_ptr<Box>& slot = old->children[changed[i].first];
+      if (!slot && Reused(*made[i])) {
+        // (It is the box that was there, restyled: as it was registered.)
+        made[i]->parent = old;
+        slot = std::move(made[i]);
+        continue;
+      }
+      if (slot) {
+        Forget(*slot);
+        lc_.tree.detached.push_back(std::move(slot));
+      }
+      made[i]->parent = old;
+      slot = std::move(made[i]);
+      Collect(lc_.tree, *slot, serial_);
+      if (lc_.tree.paintFrom) {
+        lc_.tree.paintTouched.push_back(slot.get());
+        lc_.tree.geometryTouched.push_back(slot.get());
+      }
+    }
+    // (Laid out again, as a box restyled in place whose children changed is: see RestyleInPlace.)
+    if (relay) {
+      old->InvalidateMemos();
+      old->memoDesc = -1;
+      old->minContent = old->maxContent = -1;
+      if (old->memoStore && old->memoStore->extra) old->memoStore->extra->placed.reset();
+      takenToLayOut_.insert(old);
+    }
+    old->sameDom = false;
+    element->subtreeBuilt = element->VersionsInView().subtree;
+    old->selectorBuilt = element->VersionsInView().selectorSubtree;
+    Box* kept = old;
+    parent.AddChild(TakeBox(old));
+    if (relay) kept->ForgetFeatures();
+    if (relay && lc_.tree.paintFrom) {
+      lc_.tree.paintTouched.push_back(kept);
+      lc_.tree.geometryTouched.push_back(kept);
+    }
+    if (debug) std::fprintf(stderr, "keep parent <%s>: %zu children, %zu made again, laid out again %d\n", element->localName.c_str(), at, changed.size(), relay);
+    return true;
+  }
+  std::unordered_map<const dom::Element*, std::vector<std::unique_ptr<Box>>> prebuilt_;  // see KeepParent
 
   static bool IsInline(const Box& b) { return b.inlineLevel; }
 
@@ -1867,7 +2124,8 @@ class Builder {
       const int r = !reuse_.allowed ? 0 : !element->layoutStyle ? 2 : have.author != want.author ? 3 : have.environment != want.environment ? 4 : have.parent != want.parent ? 5 : have.attr != want.attr ? 6 : have.anim != want.anim ? 7 : (have.children != want.children || have.parentChildren != want.parentChildren || have.parentChildAttr != want.parentChildAttr) ? 8 : have.epoch != want.epoch ? 9 : 10;
       static const char* names[] = {"notallowed","langBelow","nostyle","author","env","parent","attr","anim","children","epoch","other"};
       static int shown = 0;
-      if (shown++ < 60) std::fprintf(stderr, "restyle root-cause <%s%s%s> reason %s\n", element->localName.c_str(), element->FindAttribute("id") ? "#" : "", element->FindAttribute("id") ? element->FindAttribute("id")->Value().c_str() : "", names[r]);
+      static const int limit = std::max(60, std::atoi(std::getenv("SOLAR_STAMP_DEBUG")));
+      if (shown++ < limit) std::fprintf(stderr, "restyle root-cause <%s%s%s> reason %s\n", element->localName.c_str(), element->FindAttribute("id") ? "#" : "", element->FindAttribute("id") ? element->FindAttribute("id")->Value().c_str() : "", names[r]);
     }
     std::shared_ptr<const BoxStyle> style = SharedBoxStyle(element);
     // (Made from what it was made from before: it is that style, and what is under the element has nothing new from it.)
@@ -1928,6 +2186,14 @@ class Builder {
     if (g_previewBudget > 0 && g_visited >= g_previewBudget) {
       lc_.tree.truncated = true;
       return;
+    }
+    // (Made already, apart, by a KeepParent that then found it could not keep the parent: see there.)
+    if (!prebuilt_.empty()) {
+      if (const auto found = prebuilt_.find(element); found != prebuilt_.end()) {
+        for (std::unique_ptr<Box>& box : found->second) parent.AddChild(std::move(box));
+        prebuilt_.erase(found);
+        return;
+      }
     }
     bool recomputed = false, attrChanged = false, styleChanged = false, structureChanged = true;
     std::shared_ptr<const BoxStyle> styleBefore = restyleAllowed_ ? std::static_pointer_cast<const BoxStyle>(element->layoutStyle) : nullptr;
@@ -1998,6 +2264,11 @@ class Builder {
         parent.AddChild(std::move(old));
         return;
       }
+    }
+    if (!recomputed && !flat && !host && !dirtyBelow_ && !langBelow_ && style->display != Display::Contents && !style->contentVisibilityAuto && !style->IsOutOfFlow() &&
+        !element->IsHtml("html") && !element->IsHtml("body") && KeepParent(parent, element, style)) {
+      ++g_reused;
+      return;
     }
     // (Not a shadow host: what a restyle in place asks of the nodes, that they are what they were, is of the tree under it, which has nothing of its shadow tree.)
     if (recomputed && !flat && !host && !langBelow_ && styleBefore && style->display != Display::Contents && !element->IsHtml("html") && !element->IsHtml("body") &&

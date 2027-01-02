@@ -61,6 +61,9 @@ bool LonghandTextsOfStyle(const style::ComputedStyle& style, const uint16_t* ids
 uint64_t StructEpochOf(dom::Element* element);
 // Both of the above, for what asks for both: the style is found once.
 uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch);
+// The same, for an element the caller knows to be in its document's tree or not (the children of one it asked of: layout asks it of each of thousands).
+uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch, bool inDocumentTree);
+bool InDocumentTreeOf(dom::Element* element);
 // For the build of a box tree: the styles of the document's elements are asked for while nothing they are made from outside the elements changes (see style::Engine).
 struct StyleBatch {
   explicit StyleBatch(dom::Document* document);

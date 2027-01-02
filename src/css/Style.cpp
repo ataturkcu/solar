@@ -5725,8 +5725,11 @@ bool LonghandTextsOfStyle(const style::ComputedStyle& mine, const uint16_t* ids,
   return true;
 }
 
-uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch) {
-  if (NewEngine() && InDocumentTree(element)) {
+uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch) { return StyleEpochsOf(element, structEpoch, InDocumentTree(element)); }
+bool InDocumentTreeOf(dom::Element* element) { return InDocumentTree(element); }
+
+uint64_t StyleEpochsOf(dom::Element* element, uint64_t& structEpoch, bool inDocumentTree) {
+  if (NewEngine() && inDocumentTree) {
     // (The epoch as the pass over the tree left it is the element's only where nothing that pass does not follow can have changed its style: what animations give it,
     // which changes at every frame, and what a slot it is assigned to passes down, as it takes from the slot and not from its parent.)
     style::Engine& engine = DocumentEngine(element);
