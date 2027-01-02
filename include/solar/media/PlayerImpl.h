@@ -79,7 +79,14 @@ struct Player::Impl {
   size_t FrameLimit() const {
     const int players = std::max(1, Counted::count.load());
     const size_t budget = std::clamp<size_t>((size_t{384} << 20) / static_cast<size_t>(players), size_t{24} << 20, size_t{96} << 20);
-    return std::clamp<size_t>(budget / std::max<size_t>(frameBytes, 1), 3, 16);
+    // (Eight at the most: a quarter of a second at 30 frames, as much slack as a player needs against a late picture. Sixteen of a 720p video were 19 MB, kept where the card's
+    // pictures are kept; SOLAR_VIDEO_FRAMES sets another most.)
+    static const size_t most = [] {
+      const char* value = std::getenv("SOLAR_VIDEO_FRAMES");
+      const long n = value ? std::atol(value) : 0;
+      return n >= 3 && n <= 64 ? static_cast<size_t>(n) : size_t{8};
+    }();
+    return std::clamp<size_t>(budget / std::max<size_t>(frameBytes, 1), 3, most);
   }
   // The threads of a software video decoder. Every thread of a frame-threaded decoder holds pictures of its own: all the cores for one video that plays alone,
   // fewer as more of them are open (a page of twenty-eight autoplaying videos took five gigabytes with every decoder on twelve threads).

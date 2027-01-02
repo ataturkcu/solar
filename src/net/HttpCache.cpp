@@ -275,6 +275,8 @@ void HttpCache::Store(const std::string& key, const RequestFields& request, cons
   entry->requestTime = requestTime;
   entry->responseTime = responseTime;
   if (body.size() > options_.maxEntryBytes) return;
+  // (A body gathered as it came has room for as much again, at the most: it is kept as big as it is.)
+  if (body.capacity() > body.size() + body.size() / 16 + 64) body.shrink_to_fit();
   entry->body = std::make_shared<const std::string>(std::move(body));
   if (entry->size() > options_.maxEntryBytes) return;
 

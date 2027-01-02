@@ -62,13 +62,13 @@ bool MatchAt(std::string_view seg, const std::string& u, size_t pos, size_t& end
 }
 
 // The segments of a pattern, matched one after the other: the first at `start` (or, where `floating`, anywhere from there), each next one at its first place after the one before.
-bool MatchSegments(const std::string& pattern, const std::string& u, size_t start, bool floating, bool anchorEnd) {
+bool MatchSegments(std::string_view pattern, const std::string& u, size_t start, bool floating, bool anchorEnd) {
   size_t pos = start;
   size_t seg_begin = 0;
   bool first = true;
   while (true) {
     size_t star = pattern.find('*', seg_begin);
-    const bool last = star == std::string::npos;
+    const bool last = star == std::string_view::npos;
     std::string_view seg(pattern.data() + seg_begin, (last ? pattern.size() : star) - seg_begin);
     if (!seg.empty() || (last && anchorEnd)) {
       size_t end = pos;
@@ -97,12 +97,35 @@ void ContentFilter::AddList(std::string_view text) {
   while (at < text.size()) {
     size_t eol = text.find('\n', at);
     if (eol == std::string_view::npos) eol = text.size();
-    ParseLine(Trim(text.substr(at, eol - at)));
+    ParseLine(Trim(text.substr(at, eol - at)), false);
     at = eol + 1;
   }
 }
 
-bool ContentFilter::ParseLine(std::string_view line) {
+void ContentFilter::AddStaticList(std::string_view text) {
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t eol = text.find('\n', at);
+    if (eol == std::string_view::npos) eol = text.size();
+    ParseLine(Trim(text.substr(at, eol - at)), true);
+    at = eol + 1;
+  }
+}
+
+std::string_view ContentFilter::Keep(std::string_view text, bool lower) {
+  constexpr size_t kChunk = 64 << 10;
+  if (text_.empty() || textUsed_ + text.size() > textSize_) {
+    textSize_ = std::max(kChunk, text.size());
+    text_.push_back(std::make_unique<char[]>(textSize_));
+    textUsed_ = 0;
+  }
+  char* at = text_.back().get() + textUsed_;
+  for (size_t i = 0; i < text.size(); ++i) at[i] = lower && text[i] >= 'A' && text[i] <= 'Z' ? static_cast<char>(text[i] + 32) : text[i];
+  textUsed_ += text.size();
+  return {at, text.size()};
+}
+
+bool ContentFilter::ParseLine(std::string_view line, bool lasting) {
   if (line.empty() || line[0] == '!' || line[0] == '[') return false;
   for (const char* cosmetic : {"##", "#@#", "#?#", "#$#", "#%#", "#@$#", "#@?#"}) {
     if (line.find(cosmetic) != std::string_view::npos) return false;
@@ -179,12 +202,16 @@ bool ContentFilter::ParseLine(std::string_view line) {
   while (!line.empty() && line.back() == '*' && !rule.anchorEnd) line.remove_suffix(1);
   if (line.empty()) return false;
   if (line.find_first_of(" \t") != std::string_view::npos) return false;
-  rule.pattern = Lower(line);
+  // (Read where it is, in a list that stays, when it is in lower case there: most are.)
+  const bool lowered = std::none_of(line.begin(), line.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+  const std::string_view kept = lasting && lowered ? line : Keep(line, true);
+  rule.patternAt = kept.data();
+  rule.patternSize = static_cast<uint32_t>(kept.size());
 
   // The key the rule is found by: the host a `||` rule names, or the longest word of the pattern that cannot be a part of a longer one in an address.
   uint64_t key = 0;
   bool keyed = false;
-  const std::string& p = rule.pattern;
+  const std::string_view p = rule.pattern();
   if (rule.anchorHost) {
     size_t n = 0;
     while (n < p.size() && IsHostChar(p[n])) ++n;
@@ -242,12 +269,12 @@ bool ContentFilter::Matches(const Rule& rule, const FilterQuery& query, const st
     if (at != std::string::npos && at < end) begin = at + 1;
     for (size_t p = begin; p < end; ++p) {
       if (p != begin && u[p - 1] != '.') continue;
-      if (MatchSegments(rule.pattern, u, p, false, rule.anchorEnd)) return true;
+      if (MatchSegments(rule.pattern(), u, p, false, rule.anchorEnd)) return true;
     }
     return false;
   }
-  if (rule.anchorStart) return MatchSegments(rule.pattern, u, 0, false, rule.anchorEnd);
-  return MatchSegments(rule.pattern, u, 0, true, rule.anchorEnd);
+  if (rule.anchorStart) return MatchSegments(rule.pattern(), u, 0, false, rule.anchorEnd);
+  return MatchSegments(rule.pattern(), u, 0, true, rule.anchorEnd);
 }
 
 bool ContentFilter::Blocks(const FilterQuery& query) const {
@@ -392,14 +419,28 @@ void CosmeticFilter::ParseLine(std::string_view line, bool keepSpecific) {
   }
   if (rule.include.empty()) {
     if (!rule.exclude.empty()) return;
-    if (rule.selector[0] == '#' && IsSimpleName(rule.selector.substr(1))) ids_.insert(text.substr(1));
-    else if (rule.selector[0] == '.' && IsSimpleName(rule.selector.substr(1))) classes_.insert(text.substr(1));
+    // (A list that stays has the name itself: see AddStaticList.)
+    if (rule.selector[0] == '#' && IsSimpleName(rule.selector.substr(1))) ids_.insert(keepSpecific ? Keep(rule.selector.substr(1)) : rule.selector.substr(1));
+    else if (rule.selector[0] == '.' && IsSimpleName(rule.selector.substr(1))) classes_.insert(keepSpecific ? Keep(rule.selector.substr(1)) : rule.selector.substr(1));
     else if (EndsWithClassOrId(rule.selector)) genericSelectors_.push_back(text);
     return;
   }
   ++specificCount_;
   if (!keepSpecific) return;
   for (const std::string& domain : rule.include) byDomain_[domain].push_back({text, rule.exclude});
+}
+
+std::string_view CosmeticFilter::Keep(std::string_view text) {
+  constexpr size_t kChunk = 16 << 10;
+  if (text_.empty() || textUsed_ + text.size() > textSize_) {
+    textSize_ = std::max(kChunk, text.size());
+    text_.push_back(std::make_unique<char[]>(textSize_));
+    textUsed_ = 0;
+  }
+  char* at = text_.back().get() + textUsed_;
+  std::copy(text.begin(), text.end(), at);
+  textUsed_ += text.size();
+  return {at, text.size()};
 }
 
 void CosmeticFilter::SpecificFor(const std::string& host, std::vector<std::string>& out) const {

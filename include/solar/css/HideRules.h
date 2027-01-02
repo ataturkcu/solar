@@ -21,8 +21,8 @@ struct Element;
 namespace solar::css {
 
 struct HideRules {
-  const std::unordered_set<std::string>* ids = nullptr;
-  const std::unordered_set<std::string>* classes = nullptr;
+  const std::unordered_set<std::string_view>* ids = nullptr;
+  const std::unordered_set<std::string_view>* classes = nullptr;
   std::vector<std::string> exceptIds, exceptClasses;
   std::vector<std::string> selectors;  // each a selector (not a list)
 };

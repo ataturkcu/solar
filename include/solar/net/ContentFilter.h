@@ -12,6 +12,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -50,6 +51,8 @@ class ContentFilter {
  public:
   // Reads the rules of a list (may be called for several lists). Finish() has to be called after the last, before Blocks.
   void AddList(std::string_view text);
+  // The same for a list that lives as long as the filter (an embedded one): a rule's pattern that is in it as the rule has it (lower case) is read there, not copied.
+  void AddStaticList(std::string_view text);
   void Finish();
 
   // Whether a request is blocked: a rule matches it and no exception does. Safe to call from several threads once Finish has been called.
@@ -59,18 +62,25 @@ class ContentFilter {
   size_t UnindexedCount() const { return unindexed_.size(); }
 
  private:
+  // (Twenty-four bytes: the lists have a hundred thousand rules, and a rule with its pattern was some seventy.)
   struct Rule {
-    std::string pattern;  // lowercase, without the anchors; `*` and `^` are in it
+    const char* patternAt = nullptr;  // lowercase, without the anchors; `*` and `^` are in it: in the list itself, or among the copies (text_)
+    uint32_t patternSize = 0;
     uint16_t types = kFilterAllTypes;
     uint8_t party = 0;    // 0: any, 1: third-party requests only, 2: first-party only
-    bool anchorHost = false, anchorStart = false, anchorEnd = false, exception = false;
+    bool anchorHost : 1 = false, anchorStart : 1 = false, anchorEnd : 1 = false, exception : 1 = false;
     uint32_t domains = 0;  // 1 + the index in domains_, 0: none
+    std::string_view pattern() const { return {patternAt, patternSize}; }
   };
   struct DomainSet {
     std::vector<std::string> include, exclude;
   };
 
-  bool ParseLine(std::string_view line);
+  bool ParseLine(std::string_view line, bool lasting);
+  // A copy of `text`, lowered, that lives as long as the filter.
+  std::string_view Keep(std::string_view text, bool lower);
+  std::vector<std::unique_ptr<char[]>> text_;
+  size_t textUsed_ = 0, textSize_ = 0;  // of the last of text_
   bool Matches(const Rule& rule, const FilterQuery& query, const std::string& url) const;
 
   std::vector<Rule> rules_;
@@ -117,7 +127,11 @@ class CosmeticFilter {
   void SpecificFor(const std::string& host, std::vector<std::string>& out) const;
   std::vector<std::string_view> staticLists_;
 
-  std::unordered_set<std::string> ids_, classes_;
+  // (The names are read in the list that stays, or among the copies of one that does not: tens of thousands of strings were two and a half megabytes of the page's process.)
+  std::unordered_set<std::string_view> ids_, classes_;
+  std::string_view Keep(std::string_view text);
+  std::vector<std::unique_ptr<char[]>> text_;
+  size_t textUsed_ = 0, textSize_ = 0;
   std::vector<std::string> genericSelectors_;
   std::unordered_map<std::string, std::vector<Specific>> byDomain_;
   std::vector<Exception> exceptions_;

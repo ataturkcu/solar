@@ -402,13 +402,16 @@ void FillDocument(dom::Document* document) {
 namespace {
 struct AreaSum {
   double used = 0, free = 0;
+  std::map<size_t, double> freeBySize;  // by the size of the blocks: what is free in pages of that size
 };
 bool SumArea(const mi_heap_t*, const mi_heap_area_t* area, void* block, size_t, void* arg) {
   if (block || !area) return true;
   auto* sum = static_cast<AreaSum*>(arg);
   const double used = static_cast<double>(area->used) * static_cast<double>(area->block_size);
   sum->used += used;
-  sum->free += std::max(0.0, static_cast<double>(area->committed) - static_cast<double>(area->used) * static_cast<double>(area->full_block_size));
+  const double free = std::max(0.0, static_cast<double>(area->committed) - static_cast<double>(area->used) * static_cast<double>(area->full_block_size));
+  sum->free += free;
+  sum->freeBySize[area->block_size] += free;
   return true;
 }
 }  // namespace
@@ -420,6 +423,17 @@ void FillAllocator() {
   g_inUse.store(sum.used);
   g_pagesFree.store(sum.free);
   g_inUseAtMs.store(SinceBeganMs());
+  // Which sizes of blocks the free room is in (what is short-lived and what is kept for long share pages of a size, and the pages stay): the six that have the most.
+  std::vector<std::pair<double, size_t>> most;
+  for (const auto& [size, free] : sum.freeBySize) most.push_back({free, size});
+  std::sort(most.rbegin(), most.rend());
+  std::string bySize;
+  for (size_t i = 0; i < most.size() && i < 6; ++i) {
+    char one[64];
+    std::snprintf(one, sizeof(one), "%s%zu B %.1f", i ? ", " : "", most[i].second, most[i].first / kMB);
+    bySize += one;
+  }
+  if (!bySize.empty()) Set("allocator: free in its pages, by block size (MB)", 0, Pool::Count, most.size(), bySize);
 }
 
 void FillCollector() {

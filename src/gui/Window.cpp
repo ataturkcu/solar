@@ -515,9 +515,11 @@ int RunWindow(SDL_Window* window, SDL_Renderer* renderer, BrowserServices& servi
         const auto buffer = view->second.buffers.find(static_cast<uint32_t>(view->second.lastFrame));
         const auto shape = view->second.shapes.find(static_cast<uint32_t>(view->second.lastFrame));
         if (buffer != view->second.buffers.end() && shape != view->second.shapes.end()) {
+          // (The textures are given each picture whole with SDL_UpdateTexture and never locked: a static one, as a streaming one has a copy of its pixels in memory beside it
+          // for locking, four megabytes for a window of 1280 by 800, sixteen at twice the density.)
           if (!texture || textureW != shape->second.width || textureH != shape->second.height) {
             if (texture) SDL_DestroyTexture(texture);
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, shape->second.width, shape->second.height);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, shape->second.width, shape->second.height);
             textureW = shape->second.width;
             textureH = shape->second.height;
           }
@@ -566,7 +568,7 @@ int RunWindow(SDL_Window* window, SDL_Renderer* renderer, BrowserServices& servi
           const wire::NewBuffer& shape = view.shapes[frame.index];
           if (!barTexture || barTextureW != shape.width || barTextureH != shape.height) {
             if (barTexture) SDL_DestroyTexture(barTexture);
-            barTexture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, shape.width, shape.height);
+            barTexture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, shape.width, shape.height);
             barTextureW = shape.width;
             barTextureH = shape.height;
             if (barTexture) SDL_SetTextureBlendMode(barTexture, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
@@ -584,7 +586,7 @@ int RunWindow(SDL_Window* window, SDL_Renderer* renderer, BrowserServices& servi
           const wire::NewBuffer& shape = view.shapes[frame.index];
           if (!texture || textureW != shape.width || textureH != shape.height) {
             if (texture) SDL_DestroyTexture(texture);
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, shape.width, shape.height);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, shape.width, shape.height);
             textureW = shape.width;
             textureH = shape.height;
           }
