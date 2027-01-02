@@ -6837,5 +6837,18 @@ StyleBatch::~StyleBatch() {
   if (engine) static_cast<style::Engine*>(engine)->EndBatch();
 }
 
+// (For the memory report: what the older cascade keeps, which the engine leaves to it only for what is not in a document's tree and for ::first-line and ::first-letter.)
+void OldEngineCounts(size_t& elements, size_t& pseudoStyles, std::string& pseudoNames) {
+  elements = Cache().size();
+  pseudoStyles = 0;
+  std::map<std::string, size_t> by;
+  for (const auto& [element, entry] : Cache()) {
+    pseudoStyles += entry.others.size();
+    for (const auto& [name, style] : entry.others) ++by[name.empty() ? "(none)" : name];
+  }
+  pseudoNames.clear();
+  for (const auto& [name, count] : by) pseudoNames += (pseudoNames.empty() ? "" : ", ") + name + " " + std::to_string(count);
+}
+
 }  // namespace solar::css
 
