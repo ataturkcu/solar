@@ -25,6 +25,10 @@
 namespace solar::dom {
 
 namespace {
+uint64_t g_linkVersion = 1;  // see LinkVersion
+}  // namespace
+
+namespace {
 struct StringHash {
   using is_transparent = void;
   size_t operator()(std::string_view text) const { return std::hash<std::string_view>()(text); }
@@ -626,6 +630,7 @@ void DisposeDocument(Document* document) {
   for (Node* n : all) {
     MarkLinks(n);
     MarkPending(n, kPendingShadow);
+    ++g_linkVersion;
     n->parentNode = n->firstChild = n->lastChild = n->previousSibling = n->nextSibling = nullptr;
     if (n->lists) {
       // (What style and layout see of it stays until the commit: its shadow root and attributes as they were.)
@@ -680,6 +685,22 @@ uint64_t g_treeVersion = 1;
 }
 
 uint64_t TreeVersion() { return g_treeVersion; }
+
+namespace {
+bool g_keepClassChanges = false;
+constexpr size_t kClassChangesKept = 64;
+Element* g_classChanged[kClassChangesKept] = {};
+uint64_t g_classChanges = 0;
+}  // namespace
+
+uint64_t LinkVersion() { return g_linkVersion; }
+uint64_t ClassChangeCount() { return g_classChanges; }
+void KeepClassChanges() { g_keepClassChanges = true; }
+bool ClassChangesSince(uint64_t since, std::vector<Element*>& out) {
+  if (!g_keepClassChanges || since > g_classChanges || g_classChanges - since > kClassChangesKept) return false;
+  for (uint64_t n = since + 1; n <= g_classChanges; ++n) out.push_back(g_classChanged[(n - 1) % kClassChangesKept]);
+  return true;
+}
 
 namespace {
 size_t g_liveNodes = 0;
@@ -1114,6 +1135,7 @@ std::optional<DomError> Validate(Node* node, Node* parent, Node* child, bool rep
 }
 
 void Unlink(Node* node) {
+  ++g_linkVersion;
   NoteSubtreeLinked(node);
   if (node->parentNode) NoteNamedSubtree(node, DocumentOfTree(node->parentNode), false);
   NoteTreeChangeAt(node->parentNode);
@@ -1144,6 +1166,7 @@ void Unlink(Node* node) {
 }
 
 void Link(Node* node, Node* parent, Node* child) {
+  ++g_linkVersion;
   NoteSubtreeLinked(node);
   NoteNamedSubtree(node, DocumentOfTree(parent), true);
   NoteTreeChangeAt(parent);
@@ -1290,6 +1313,10 @@ namespace {
 // What attributes did, for style to tell which of the changes the elements under an element are told by (see Element::attrLog). Called just before the damage is noted, which gives
 // the element the next number.
 void RecordAttrChange(Element* element, const Attr& attribute, const std::string& oldValue, const std::string& newValue) {
+  if (g_keepClassChanges && attribute.namespaceUri.empty() && attribute.localName.str() == "class") {
+    const Node* root = ShadowIncludingRoot(element);
+    if (root && root->IsDocument()) g_classChanged[g_classChanges++ % kClassChangesKept] = element;
+  }
   constexpr size_t kKept = 12;
   std::vector<Element::AttrChange>& log = element->MakeRare().attrLog;
   if (log.size() >= kKept) log.erase(log.begin());

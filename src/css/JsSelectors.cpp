@@ -4,6 +4,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -68,25 +71,95 @@ const std::string* OnlyClass(const SelectorList& list) {
   return &compound.simples.front().name.str();
 }
 
-// Calls `f` with each element below `root` that has the class, in the order of the tree, until it answers false: as `.class` matches outside quirks (where a class
-// is matched without case), with the classes of each element as style keeps them split and hashed (style::AtomsOf), the hash asked before the text. (Through the
-// matcher of any selector each of the 70,000 elements of a code view cost some 140 instructions: of a step that moves a highlighted line, the half that was not
-// style and layout.)
+// Whether the element has the class, as `.class` matches outside quirks (where a class is matched without case): by the classes style keeps split and hashed for
+// it (style::AtomsOf), the hash asked before the text.
+bool HasClassHashed(const dom::Element* element, uint32_t hash, const std::string& name) {
+  const style::ElementAtoms& atoms = style::AtomsOf(element);
+  for (const style::ElementAtoms::Class& c : atoms.List()) {
+    if (c.hash == hash && c.length == name.size() && atoms.Classes().compare(c.start, c.length, name) == 0) return true;
+  }
+  return false;
+}
+
+// (As AtomsOf hashes a class.)
+uint32_t ClassHash(const std::string& name) {
+  uint32_t hash = 2166136261u;
+  for (const char c : name) hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  return hash;
+}
+
+// Calls `f` with each element below `root` that has the class, in the order of the tree, until it answers false. (Through the matcher of any selector each of the
+// 70,000 elements of a code view cost some 140 instructions: of a step that moves a highlighted line, the half that was not style and layout.)
 template <class F>
 void EachWithClass(dom::Node* root, const std::string& name, F&& f) {
-  uint32_t hash = 2166136261u;  // (as AtomsOf hashes a class)
-  for (const char c : name) hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  const uint32_t hash = ClassHash(name);
   for (dom::Node* node = root->NextInTree(root); node; node = node->NextInTree(root)) {
-    if (!node->IsElement()) continue;
-    dom::Element* element = static_cast<dom::Element*>(node);
-    const style::ElementAtoms& atoms = style::AtomsOf(element);
-    for (const style::ElementAtoms::Class& c : atoms.List()) {
-      if (c.hash == hash && c.length == name.size() && atoms.Classes().compare(c.start, c.length, name) == 0) {
-        if (!f(element)) return;
-        break;
-      }
-    }
+    if (node->IsElement() && HasClassHashed(static_cast<dom::Element*>(node), hash, name) && !f(static_cast<dom::Element*>(node))) return;
   }
+}
+
+// What querySelectorAll found last for a few classes in a document, kept while no node came or went in any tree since (dom::LinkVersion) and brought up to date with
+// the elements whose class changed (dom::ClassChangesSince). "Take the highlight off every line that has it" is asked again and again of a page of 70,000
+// elements, for the one that has it: each was a walk of all of them.
+struct ClassFound {
+  const dom::Document* document = nullptr;
+  std::string name;
+  std::vector<dom::Element*> elements;  // in the order of the tree
+  uint64_t links = 0, classes = 0;
+};
+
+constexpr size_t kClassesKept = 4;
+ClassFound* KeptClasses() {
+  static thread_local ClassFound kept[kClassesKept];
+  return kept;
+}
+
+// The elements of `document`'s tree (not of its shadow trees) that have the class, from what was kept, or null where it has to be walked.
+const std::vector<dom::Element*>* KeptWithClass(const dom::Document* document, const std::string& name) {
+  ClassFound* kept = KeptClasses();
+  for (size_t i = 0; i < kClassesKept; ++i) {
+    ClassFound& found = kept[i];
+    if (found.document != document || found.name != name) continue;
+    std::vector<dom::Element*> changed;
+    if (found.links != dom::LinkVersion() || !dom::ClassChangesSince(found.classes, changed)) {
+      found.document = nullptr;
+      return nullptr;
+    }
+    const uint32_t hash = ClassHash(name);
+    for (dom::Element* element : changed) {
+      const dom::Node* top = element;
+      while (top->parentNode) top = top->parentNode;
+      if (top != document) continue;  // (in a shadow tree: never among them, as no node moved since)
+      const bool has = HasClassHashed(element, hash, name);
+      const auto at = std::lower_bound(found.elements.begin(), found.elements.end(), element, [](const dom::Element* a, const dom::Element* b) { return dom::TreeOrderLess(a, b); });
+      const bool among = at != found.elements.end() && *at == element;
+      if (has && !among) found.elements.insert(at, element);
+      else if (!has && among) found.elements.erase(at);
+    }
+    found.classes = dom::ClassChangeCount();
+    return &found.elements;
+  }
+  return nullptr;
+}
+
+// Keeps what a walk found, as of `links` and `classes` (read before it).
+void KeepWithClass(const dom::Document* document, const std::string& name, const std::vector<dom::Node*>& elements, uint64_t links, uint64_t classes) {
+  constexpr size_t kMost = 4096;  // (a longer list is not kept: it is the memory of a pointer for each)
+  if (elements.size() > kMost) return;
+  static thread_local size_t next = 0;
+  ClassFound* kept = KeptClasses();
+  ClassFound* slot = nullptr;
+  for (size_t i = 0; i < kClassesKept && !slot; ++i) {
+    if (kept[i].document == document && kept[i].name == name) slot = &kept[i];
+  }
+  if (!slot) slot = &kept[next++ % kClassesKept];
+  slot->document = document;
+  slot->name = name;
+  slot->elements.clear();
+  for (dom::Node* node : elements) slot->elements.push_back(static_cast<dom::Element*>(node));
+  slot->links = links;
+  slot->classes = classes;
+  dom::KeepClassChanges();
 }
 
 // The elements of the tree of `self` that have the id, below it, in the order of the tree, found by the index of the ids of the document: for a node whose tree is the document's, and
@@ -197,10 +270,32 @@ Value QuerySelectorAll(Context& ctx, Value t, qe::Args args, Value) {
     }
   }
   if (const std::string* name = OnlyClass(*list); name && !context.quirks) {
+    static const bool off = std::getenv("SOLAR_NO_CLASS_FOUND") != nullptr;
+    static const bool check = std::getenv("SOLAR_CLASS_FOUND_CHECK") != nullptr;
+    const bool keep = !off && self->IsDocument() && !dom::InCommittedView();
+    const dom::Document* document = keep ? static_cast<const dom::Document*>(self) : nullptr;
+    if (keep) {
+      if (const std::vector<dom::Element*>* kept = KeptWithClass(document, *name)) {
+        found.assign(kept->begin(), kept->end());
+        if (!check) return qe::FromObject(dom::NewStaticNodeList(ctx, std::move(found)));
+        std::vector<dom::Node*> walked;
+        EachWithClass(self, *name, [&](dom::Element* element) {
+          walked.push_back(element);
+          return true;
+        });
+        if (walked != found) {
+          std::fprintf(stderr, "SOLAR_CLASS_FOUND_CHECK: .%s kept %zu, walked %zu\n", name->c_str(), found.size(), walked.size());
+          std::abort();
+        }
+        return qe::FromObject(dom::NewStaticNodeList(ctx, std::move(found)));
+      }
+    }
+    const uint64_t links = dom::LinkVersion(), classes = dom::ClassChangeCount();
     EachWithClass(self, *name, [&](dom::Element* element) {
       found.push_back(element);
       return true;
     });
+    if (keep) KeepWithClass(document, *name, found, links, classes);
     return qe::FromObject(dom::NewStaticNodeList(ctx, std::move(found)));
   }
   std::vector<dom::Element*> roots;
