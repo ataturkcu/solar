@@ -205,9 +205,9 @@ std::atomic<uint64_t> g_blocked{0};
 const net::ContentFilter& Filter() {
   static const net::ContentFilter filter = [] {
     net::ContentFilter f;
-    for (const char* const* piece = web::kScriptFilterLists; *piece; ++piece) f.AddList(*piece);
+    for (const char* const* piece = web::kScriptFilterLists; *piece; ++piece) f.AddStaticList(*piece);
     f.Finish();
-    ReleaseFilterLists();  // (the rules are copies)
+    ReleaseFilterLists();  // (what the rules read of them is read from the file again when it is asked for)
     return f;
   }();
   return filter;

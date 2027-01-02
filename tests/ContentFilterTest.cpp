@@ -51,6 +51,17 @@ int main(int argc, char** argv) {
     Check("in the path is no host", !Blocked(f, "https://news.org/?u=https://ads.example.com/", "news.org"));
   }
   {
+    // A list that stays: a pattern in lower case is read in it, another is copied lowered; a moved filter keeps its copies.
+    static const std::string list = "||ads.example.com^\n||Tracker.Example.net^$script\n/Banner/Top.\n";
+    ContentFilter f;
+    f.AddStaticList(list);
+    f.Finish();
+    ContentFilter moved = std::move(f);
+    Check("static list, lower case", Blocked(moved, "https://ads.example.com/x.js", "news.org"));
+    Check("static list, upper case lowered", Blocked(moved, "https://tracker.example.net/t.js", "news.org"));
+    Check("static list, path", Blocked(moved, "https://cdn.org/banner/top.png", "news.org", kFilterImage));
+  }
+  {
     ContentFilter f = Make("||example.com/ads/*$script,third-party\n");
     Check("path rule", Blocked(f, "https://example.com/ads/a.js", "x.org"));
     Check("type", !Blocked(f, "https://example.com/ads/a.png", "x.org", kFilterImage));
