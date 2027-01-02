@@ -122,7 +122,8 @@ class Engine {
   // stamp (Recalc), and its style is not one made again at every ask (a container's). 0 otherwise.
   uint64_t KnownEpochOf(const dom::Element* element) const;
   // EpochOf, read as it is where nothing has changed since the pass over the tree made in this batch (BeginBatch): a layout build asks it of every element whose
-  // box it takes over, and bringing each up to date was most of a step that changes the class of one line of a long page of code.
+  // box it takes over, and bringing each up to date was most of a step that changes the class of one line of a long page of code. The pass does not follow what
+  // animations give an element, nor what a slot passes to what is assigned to it: where those may be, the caller asks EpochOf.
   uint64_t CurrentEpochOf(dom::Element* element);
   // The element's style is watched from now on: each time it is made again, the element is put on its document's list (Document::styleWatchedChanged), which
   // TakeWatched empties. (The transitions of script looked at the epoch of every element they had seen at each flush: eight thousand cells of a page of code, at every hover.)
