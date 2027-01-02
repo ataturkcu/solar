@@ -107,6 +107,11 @@ class Lexer {
     return tokens;
   }
   Token Next() { return ConsumeToken(); }
+  // See TokenReader::Position.
+  const char* Here() const {
+    if constexpr (std::is_same_v<S, std::string_view>) return input_.data() + pos_;
+    else return nullptr;
+  }
 
   // See TokenReader::TakeSimpleBlock.
   bool TakeSimpleBlock(std::string_view& out) {
@@ -559,6 +564,10 @@ TokenReader::~TokenReader() = default;
 
 Token TokenReader::Next() {
   return std::visit([](auto& lexer) { return lexer.Next(); }, impl_->lexer);
+}
+
+const char* TokenReader::Position() const {
+  return std::visit([&](const auto& lexer) { return lexer.Here(); }, impl_->lexer);
 }
 
 bool TokenReader::TakeSimpleBlock(std::string_view& out) {

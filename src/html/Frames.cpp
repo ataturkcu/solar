@@ -175,6 +175,19 @@ thread_local int g_sheetLoads = 0;
 bool LoadingStyleSheet() { return g_sheetLoads > 0; }
 
 // The text of a style sheet: it is a resource whose wait the page must not be shown through (it is not drawn before its rules are known).
+// The same as the text the environment keeps (see LoadNoCorsShared): a sheet keeps it as its source, not a copy.
+std::optional<std::string> LoadSheetResource(const std::string& url);
+std::shared_ptr<const std::string> LoadSheetResourceShared(const std::string& url) {
+  if (url.starts_with("blob:") || url.starts_with("data:") || !g_environment) {
+    std::optional<std::string> text = LoadSheetResource(url);
+    return text ? std::make_shared<const std::string>(std::move(*text)) : nullptr;
+  }
+  ++g_sheetLoads;
+  std::shared_ptr<const std::string> text = g_environment->LoadNoCorsShared(url, true);
+  --g_sheetLoads;
+  return text;
+}
+
 std::optional<std::string> LoadSheetResource(const std::string& url) {
   ++g_sheetLoads;
   std::optional<std::string> text = LoadNoCorsResource(url, true);
@@ -762,7 +775,7 @@ void UpdateLink(dom::Element* link) {
     });
     return;
   }
-  const std::optional<std::string> text = LoadSheetResource(address);
+  std::shared_ptr<const std::string> text = LoadSheetResourceShared(address);
   if (!text) {
     const bool counted = DelayLoad(document);
     QueueTask(document, "link error", link, [link, document, counted] {
@@ -772,7 +785,7 @@ void UpdateLink(dom::Element* link) {
     return;
   }
   Context& ctx = *document->context;
-  css::CssStyleSheet* sheet = css::NewLinkedSheet(ctx, link, address, *text);
+  css::CssStyleSheet* sheet = css::NewLinkedSheet(ctx, link, address, std::move(text));
   css::ProcessImports(ctx, sheet, [](const std::string& url) { return LoadSheetResource(url); });
   // An alternate style sheet with a title is off until it is chosen.
   if (HasToken(rel->value, "alternate") && sheet->hasTitle && !link->X().linkExplicitlyEnabled) sheet->disabled = true;

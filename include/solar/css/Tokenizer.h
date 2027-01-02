@@ -74,6 +74,8 @@ class TokenReader {
   TokenReader(const TokenReader&) = delete;
   TokenReader& operator=(const TokenReader&) = delete;
   Token Next();
+  // Where in the text the next token starts (or the comment before it), when the reader reads the text as it is; null when it reads a copy made of it.
+  const char* Position() const;
   // Just after the { of a block: the text up to the } that ends it, which is read past, when that text is plain enough to be read as declarations straight from it
   // (no string, comment, escape, block, bracket or at-rule; ASCII). False, with nothing read, otherwise.
   bool TakeSimpleBlock(std::string_view& out);

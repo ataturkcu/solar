@@ -57,6 +57,9 @@ struct Rule {
   // values are not made. The text is the sheet's, and lives as long as the rule is being given.
   bool raw = false;
   std::string_view rawBlock;
+  // A qualified rule's prelude as it was written (from where its first token, or a comment before it, starts to its {), where it was read from the sheet's text as it is;
+  // empty otherwise. The text is the sheet's, as with rawBlock.
+  std::string_view rawPrelude;
 };
 
 // What a block holds: declarations and, in a nested context, rules, in the order they were written.

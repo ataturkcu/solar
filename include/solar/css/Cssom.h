@@ -34,7 +34,7 @@ struct MediaList;
 struct CssRuleList;
 
 // The kinds of rule. The first values are CSSRule.type's.
-enum class RuleKind {
+enum class RuleKind : uint8_t {
   Style = 1,
   Import = 3,
   Media = 4,
@@ -83,18 +83,36 @@ namespace solar::css {
 class DeclarationItems {
  public:
   using Vec = std::vector<DeclarationEntry>;
-  explicit DeclarationItems(CssDeclarations* owner) : owner_(owner) {}
+  explicit DeclarationItems(CssDeclarations*) {}  // (always the `items` of its block: see Owner)
+  DeclarationItems(const DeclarationItems&) = delete;
+  DeclarationItems& operator=(const DeclarationItems&) = delete;
+  ~DeclarationItems() { DropPending(); }
   // What a block kept as text holds that the whole of the rules is looked at for (see PendingKind in Cssom.cpp).
   // (kContent: a content declaration, what ::before and ::after are made for; kForPseudo is that or a var(), which a shorthand may be pending on.)
   enum : uint8_t { kNotPlain = 1, kAnimation = 2, kForPseudo = 4, kStartsAnimation = 8, kContent = 16 };
   // Whether the declarations are still the text they were given as, which looking at them would make.
-  bool Pending() const { return pending_ != nullptr; }
+  bool Pending() const { return pending_ != 0; }
   // Kept as text, and plain: nothing in it is anything the whole of the rules is looked at for (no custom property, var(), animation or content).
-  bool Lazy() const { return pending_ != nullptr && !(flags_ & kNotPlain); }
+  bool Lazy() const { return pending_ != 0 && !(flags_ & kNotPlain); }
   uint8_t PendingFlags() const { return pending_ ? flags_ : 0; }
-  // The text of a block that is kept as text: records of a letter for the priority, the name, \x1f, the value, apart by \x1e.
-  const std::string* PendingText() const { return pending_.get(); }
-  void SetPending(std::string text, uint8_t flags = 0) { Forget(); pending_ = std::make_unique<std::string>(std::move(text)); flags_ = flags; }
+  // The text of a block that is kept as text, to look for a name in: records of a letter for the priority, the name, \x1f, the value, apart by \x1e; or the block as its
+  // sheet has it (see SetPendingRange).
+  std::string_view PendingText() const;
+  void SetPending(std::string text, uint8_t flags = 0) {
+    Forget();
+    DropPending();
+    pending_ = reinterpret_cast<uintptr_t>(new std::string(std::move(text)));
+    flags_ = flags;
+  }
+  // The block is the text at `offset` of the sheet of the rule the block is of, `length` bytes, as it was parsed (its source), read again when it is made: not a copy of it
+  // (a rule of a big site's sheet kept a hundred bytes of it, and the sheet's text is kept whole by the network anyway).
+  void SetPendingRange(uint32_t offset, uint32_t length, uint8_t flags) {
+    Forget();
+    DropPending();
+    pending_ = (static_cast<uintptr_t>(length) << 33) | (static_cast<uintptr_t>(offset) << 1) | 1;
+    flags_ = flags;
+  }
+  bool PendingIsRange() const { return pending_ & 1; }
   // The block as the style engine takes it, made when first asked for; let go when the declarations change (see CssDeclarations::Changed).
   const style::Block& Compiled() const;
   void Forget() {
@@ -120,14 +138,22 @@ class DeclarationItems {
   Vec::iterator erase(Vec::iterator at) { Forget(); return vec().erase(at); }
   Vec::iterator erase(Vec::iterator from, Vec::iterator to) { Forget(); return vec().erase(from, to); }
   template <class... A> Vec::iterator insert(A&&... a) { Forget(); return vec().insert(std::forward<A>(a)...); }
-  void clear() { Forget(); pending_.reset(); flags_ = 0; items_.clear(); }
+  void clear() { Forget(); DropPending(); flags_ = 0; items_.clear(); }
   void shrink_to_fit() { items_.shrink_to_fit(); }
-  DeclarationItems& operator=(Vec other) { Forget(); pending_.reset(); flags_ = 0; items_ = std::move(other); return *this; }
+  DeclarationItems& operator=(Vec other) { Forget(); DropPending(); flags_ = 0; items_ = std::move(other); return *this; }
+  // What a block kept as a range of its sheet's text is made now: its sheet is about to let go of the rule (or of the text).
+  void MakeNow() const { if (PendingIsRange()) Force(); }
 
  private:
   void Force() const;
-  CssDeclarations* owner_;
-  mutable std::unique_ptr<std::string> pending_;
+  CssDeclarations* Owner() const;  // the block it is the items of (found from where it is in it, not kept: a block of a rule is a cell of 128 bytes and not 136)
+  std::string_view RangeText() const;  // a range's text in the sheet
+  void DropPending() const {
+    if (pending_ && !(pending_ & 1)) delete reinterpret_cast<std::string*>(pending_);
+    pending_ = 0;
+  }
+  // Kept as text: 0 none; a std::string of records that it owns; or, with the low bit set, a range of the sheet's text (offset in the next 32 bits, length in the rest).
+  mutable uintptr_t pending_ = 0;
   mutable Vec items_;
   mutable std::shared_ptr<const style::Block> compiled_;
   uint32_t generation_ = 0;
@@ -138,16 +164,19 @@ class DeclarationItems {
 struct CssDeclarations : Quanta::DOMObject {
   DeclarationItems items{this};
   CssRule* parentRule = nullptr;
-  dom::Element* ownerElement = nullptr;  // for the style attribute
   bool readonly = false;                  // computed style
   bool updatingAttribute = false;
   // getComputedStyle's: the element the values are the computed ones of, read when they are asked for.
   // Only those objects have it, so it is made for them and the others keep one pointer.
+  // (With the element of a style attribute: what few blocks have, apart, so that a block of a rule is a cell of 128 bytes and not 160.)
   struct Computed {
     dom::Element* element = nullptr;
     Quanta::Context* context = nullptr;
     std::string pseudo;   // "before", "after"...: the style of the pseudo-element
+    dom::Element* owner = nullptr;  // the style attribute's element
   };
+  dom::Element* ownerElement() const { return computed_ ? computed_->owner : nullptr; }
+  void SetOwnerElement(dom::Element* element) { if (element || computed_) ComputedMut().owner = element; }
   dom::Element* computedElement() const { return computed_ ? computed_->element : nullptr; }
   Quanta::Context* computedContext() const { return computed_->context; }
   const std::string& computedPseudo() const { return computed_->pseudo; }
@@ -202,15 +231,96 @@ struct MediaList : Quanta::DOMObject {
 };
 
 struct CssRule : Quanta::DOMObject {
-  RuleKind kind = RuleKind::Style;
   CssRule* parentRule = nullptr;
   CssStyleSheet* parentSheet = nullptr;
 
-  // Style rule, page rule, font-face, keyframe, counter-style, property, nested declarations: a block of declarations.
-  CssDeclarations* style = nullptr;
-  // Style rule: its selector list as written (serialized), and parsed. Page rule: the selector text.
-  RareString selectorText;  // (a page rule's; a style rule's is made from `selectors` when it is asked for: SelectorTextOf)
-  std::shared_ptr<SelectorList> selectors;
+  // Style rule, page rule, font-face, keyframe, counter-style, property, nested declarations: a block of declarations. A style rule's block of plain declarations is a range
+  // of its sheet's text until something asks for the block itself (an element the rule is for, script): the block, a cell of 128 bytes, is made then. Of the tens of thousands
+  // of rules of a big site, most never are.
+  class RuleStyle {
+   public:
+    RuleStyle() = default;
+    RuleStyle(const RuleStyle&) = delete;
+    RuleStyle& operator=(const RuleStyle&) = delete;
+    RuleStyle& operator=(CssDeclarations* declarations) {
+      bits_ = reinterpret_cast<uintptr_t>(declarations);
+      return *this;
+    }
+    // The block, made now if it is still a range (with the sheet's realm).
+    CssDeclarations* Get() const;
+    CssDeclarations* operator->() const { return Get(); }
+    CssDeclarations& operator*() const { return *Get(); }
+    // The block if it is made; null while it is a range.
+    CssDeclarations* Made() const { return bits_ & 1 ? nullptr : reinterpret_cast<CssDeclarations*>(bits_); }
+    explicit operator bool() const { return bits_ != 0; }
+    bool IsRange() const { return bits_ & 1; }
+    // What DeclarationItems says of its block, without making it: whether it is kept as text, whether that is plain, its flags, its text.
+    bool Pending() const;
+    bool Lazy() const;
+    uint8_t PendingFlags() const;
+    std::string_view PendingText() const;
+    uint32_t Generation() const;
+    // A range of the sheet's text, `flags` as DeclarationItems keeps them (at most 29 bits of offset and of length).
+    void SetRange(uint32_t offset, uint32_t length, uint8_t flags) { bits_ = (static_cast<uintptr_t>(length) << 35) | (static_cast<uintptr_t>(offset) << 6) | (static_cast<uintptr_t>(flags & 31) << 1) | 1; }
+    static constexpr size_t kMostRange = size_t{1} << 29;
+
+   private:
+    uint32_t Offset() const { return static_cast<uint32_t>((bits_ >> 6) & ((1u << 29) - 1)); }
+    uint32_t Length() const { return static_cast<uint32_t>(bits_ >> 35); }
+    const CssRule* Owner() const;
+    mutable uintptr_t bits_ = 0;
+  };
+  RuleStyle style;
+  // Style rule: its selector list, parsed (its text is made from it when it is asked for: SelectorTextOf). A page rule's selector text is among the extras.
+  // They can sleep: a rule of a sheet's text that no element has looked at for a while keeps what the rule sets need of it (SleepingSelectors) and not the selectors, which
+  // are parsed again from the text (the prelude) when anything asks for them. Of a big page's tens of thousands of rules most are never looked at: the selectors were three
+  // hundred and fifty bytes of each (see css::SleepRules).
+  class RuleSelectors {
+   public:
+    RuleSelectors() = default;
+    RuleSelectors(const RuleSelectors&) = delete;
+    RuleSelectors& operator=(const RuleSelectors&) = delete;
+    ~RuleSelectors() { Drop(); }
+    RuleSelectors& operator=(std::shared_ptr<SelectorList> list) {
+      Drop();
+      if (list) bits_ = reinterpret_cast<uintptr_t>(new std::shared_ptr<SelectorList>(std::move(list))) | kShared;
+      return *this;
+    }
+    explicit operator bool() const { return bits_ != 0; }
+    // (These wake them.)
+    SelectorList& operator*() const { return *get(); }
+    SelectorList* operator->() const { return get(); }
+    SelectorList* get() const {
+      if (Asleep()) Wake();
+      return (bits_ & kShared) ? HeldShared()->get() : reinterpret_cast<SelectorList*>(bits_);
+    }
+    // (Shared with the rules nested in it, whose & it stands for: held as a shared_ptr from then on.)
+    const std::shared_ptr<SelectorList>& Shared() const;
+    bool Asleep() const { return (bits_ & kAsleep) != 0; }
+    const SleepingSelectors* Sleeping() const { return Asleep() ? reinterpret_cast<const SleepingSelectors*>(bits_ & ~kTags) : nullptr; }
+    // How many there are, without waking them.
+    size_t Count() const { return Asleep() ? Sleeping()->count : bits_ ? get()->size() : 0; }
+    // Whether anything but the rule holds them.
+    bool HeldElsewhere() const { return (bits_ & kShared) && HeldShared()->use_count() != 1; }
+    // They as they are, or parsed again into `scratch` and left asleep (for a look at all of a sheet's rules).
+    const SelectorList& Peek(std::optional<SelectorList>& scratch) const;
+    // Only while they are awake, held by nothing else, and the rule has its prelude.
+    void Sleep(SleepingSelectors* summary);
+    void Wake() const;
+    // They as they were parsed from the text: null where they can not be.
+    std::optional<SelectorList> Reparse() const;
+    // Where the prelude is in the sheet's text (without the {): while they sleep, as they keep it; while they are awake, from where the block's text is.
+    bool PreludeOf(uint32_t& offset, uint16_t& length) const;
+
+   private:
+    // Eight bytes (the rule is a cell of 112): the list the rule owns alone, a shared_ptr to it (kShared), or what they keep while they sleep (kAsleep).
+    static constexpr uintptr_t kAsleep = 1, kShared = 2, kTags = 3;
+    std::shared_ptr<SelectorList>* HeldShared() const { return reinterpret_cast<std::shared_ptr<SelectorList>*>(bits_ & ~kTags); }
+    void Drop();
+    const CssRule* Owner() const;
+    mutable uintptr_t bits_ = 0;
+  };
+  RuleSelectors selectors;
   // What a style rule needs of an element at the least, one key (an id, a class or a type) for each of its selectors: worked out when it is first looked at, and kept
   // beside the rule (seventy-three bytes in every rule of a page that has tens of thousands, whether or not anything has looked).
   struct Quick {
@@ -218,22 +328,80 @@ struct CssRule : Quanta::DOMObject {
     std::vector<uint64_t> markers;  // and the pseudo-element each selector ends in (0: none)
     std::vector<std::vector<uint64_t>> ancestors;  // for each selector, the keys the elements around the one it is for must have
     uint8_t state = 0;  // 0: not worked out; 1: every selector has a key; 2: some has none
+    // `selectors` compiled, one for each, for the rule sets (a sheet that many shadow trees adopt is in a set for each of them): made when an element first looks at the rule.
+    std::shared_ptr<const std::vector<style::CompiledSelector>> compiled;
   };
-  std::unique_ptr<Quick> quick_;
-  Quick& QuickMut() { if (!quick_) quick_ = std::make_unique<Quick>(); return *quick_; }
+  mutable std::unique_ptr<Quick> quick_;
+  Quick& QuickMut() const { if (!quick_) quick_ = std::make_unique<Quick>(); return *quick_; }
+  std::shared_ptr<const std::vector<style::CompiledSelector>>& Compiled() const { return QuickMut().compiled; }
+  void ForgetCompiled() { if (quick_) quick_->compiled.reset(); }
   const std::vector<uint64_t>& quickKeys() const { static const std::vector<uint64_t> none; return quick_ ? quick_->keys : none; }
   const std::vector<uint64_t>& quickMarkers() const { static const std::vector<uint64_t> none; return quick_ ? quick_->markers : none; }
   const std::vector<std::vector<uint64_t>>& quickAncestors() const { static const std::vector<std::vector<uint64_t>> none; return quick_ ? quick_->ancestors : none; }
   uint8_t quickState() const { return quick_ ? quick_->state : 0; }
   // Grouping rules (media, supports, layer, container, scope, starting-style, style rules with nested rules,
-  // keyframes, page rules with margin rules): the rules in them.
-  std::vector<CssRule*> rules;
-  CssRuleList* ruleList = nullptr;
-  // Media rule, import rule: the media; import rule: the address and the sheet it brought in.
-  MediaList* media = nullptr;
+  // keyframes, page rules with margin rules): the rules in them. (One pointer where there are none, as for nearly every style rule: the rules of a big site are tens of
+  // thousands, and a rule is a cell of the heap's size classes, where 24 bytes less made it 128 and not 160.)
+  class RuleChildren {
+   public:
+    using Vec = std::vector<CssRule*>;
+    RuleChildren() = default;
+    RuleChildren(const RuleChildren& other) : v_(other.v_ && !other.v_->empty() ? std::make_unique<Vec>(*other.v_) : nullptr) {}
+    RuleChildren& operator=(const RuleChildren& other) {
+      if (this != &other) v_ = other.v_ && !other.v_->empty() ? std::make_unique<Vec>(*other.v_) : nullptr;
+      return *this;
+    }
+    RuleChildren& operator=(Vec other) {
+      v_ = other.empty() ? nullptr : std::make_unique<Vec>(std::move(other));
+      return *this;
+    }
+    operator const Vec&() const { return Get(); }
+    const Vec& Get() const { return v_ ? *v_ : Empty(); }
+    Vec& Mut() {
+      if (!v_) v_ = std::make_unique<Vec>();
+      return *v_;
+    }
+    bool empty() const { return !v_ || v_->empty(); }
+    size_t size() const { return v_ ? v_->size() : 0; }
+    CssRule* operator[](size_t i) const { return (*v_)[i]; }
+    CssRule*& operator[](size_t i) { return (*v_)[i]; }
+    CssRule* front() const { return v_->front(); }
+    CssRule* back() const { return v_->back(); }
+    Vec::const_iterator begin() const { return Get().begin(); }
+    Vec::const_iterator end() const { return Get().end(); }
+    Vec::iterator begin() { return v_ ? v_->begin() : Empty().begin(); }
+    Vec::iterator end() { return v_ ? v_->end() : Empty().end(); }
+    void push_back(CssRule* rule) { Mut().push_back(rule); }
+    // (By the place: an iterator taken while there were none is of the empty list, not of the one made for the rule.)
+    Vec::iterator insert(Vec::const_iterator at, CssRule* rule) {
+      const auto place = at - Get().begin();
+      Vec& list = Mut();
+      return list.insert(list.begin() + place, rule);
+    }
+    Vec::iterator erase(Vec::const_iterator at) { return Mut().erase(at); }
+    Vec::iterator erase(Vec::const_iterator from, Vec::const_iterator to) {
+      if (from == to) return begin() + (from - Get().begin());
+      return Mut().erase(from, to);
+    }
+    void clear() { v_.reset(); }
+    void reserve(size_t n) { if (n) Mut().reserve(n); }
+    void shrink_to_fit() { if (v_) v_->shrink_to_fit(); }
+
+   private:
+    static Vec& Empty() {
+      static Vec none;
+      return none;
+    }
+    std::unique_ptr<Vec> v_;
+  };
+  RuleChildren rules;
+  // Media rule, import rule: the media (among the extras: a style rule has none).
+  MediaList* media() const { return extras_ ? extras_->media : nullptr; }
+  void SetMedia(MediaList* list) { ExtrasMut().media = list; }
   // What a few kinds of rule have and a style rule does not (the layer of an import or a layer rule, the conditions of an import, a supports rule and a container rule, the
   // bounds of a scope rule, the sheet an import brought in): made for the rule that has one.
   struct Extras {
+    MediaList* media = nullptr;  // see media()
     RareString layerName;       // import and layer rules: the layer, a layer statement: the names, comma-separated
     RareString supportsText;    // import rule's supports(), supports rule's condition, container rule's condition
     RareString containerName, containerQuery;  // a container rule: the name, and the condition, when there is one query
@@ -243,6 +411,10 @@ struct CssRule : Quanta::DOMObject {
     RareString prefix, namespaceUri;  // namespace rule
     RareString name;            // keyframes rule, property rule, counter-style, layer block: the name. Keyframe rule: the key text
     RareString prelude;         // the prelude of a rule this module keeps as written (container, scope, page): its serialization
+    RareString selectorText;    // a page rule's selector text
+    CssRuleList* ruleList = nullptr;  // cssRules, once script has asked for it
+    std::unique_ptr<RegisteredProperty> registered;  // a property rule: what it registers, if it is a valid one
+    uint32_t selectorsChanged = 0;
   };
   std::unique_ptr<Extras> extras_;
   Extras& ExtrasMut() { if (!extras_) extras_ = std::make_unique<Extras>(); return *extras_; }
@@ -259,18 +431,22 @@ struct CssRule : Quanta::DOMObject {
   const RareString& prelude() const { static const RareString none; return extras_ ? extras_->prelude : none; }
   CssStyleSheet* importedSheet() const { return extras_ ? extras_->importedSheet : nullptr; }
   // Scope rule: <scope-start> and <scope-end> (none: absent).
+  RuleKind kind = RuleKind::Style;  // (beside the other small ones: a page has tens of thousands of rules)
   bool isNested = false;  // a style rule inside another
-  uint32_t selectorsChanged = 0;  // how many times script has given a style rule other selectors
-  // `selectors` compiled, one for each, for the rule sets: a sheet that many shadow trees adopt is in a set for each of them.
-  mutable std::shared_ptr<const std::vector<style::CompiledSelector>> compiled;
+  // How far before its block's text (after the {) in its sheet's text its prelude starts, where it was parsed from there and can be parsed from it again (0: it can not): what
+  // its selectors are made from again when they wake (see RuleSelectors). (Two bytes: the rule is a cell of 128 bytes.)
+  uint16_t preludeReach = 0;
+  // How many times script has given a style rule other selectors.
+  uint32_t selectorsChanged() const { return extras_ ? extras_->selectorsChanged : 0; }
   // No other rule has had it: what is kept of a rule is not taken for one that came to the same address.
   static uint32_t NextSerial() {
     static uint32_t last = 0;
     return ++last;
   }
   const uint32_t serial = NextSerial();
-  // A property rule: what it registers, if it is a valid one.
-  std::unique_ptr<RegisteredProperty> registered;  // (made for the rule that registers one: of a rule in a hundred it is a hundred and fifty bytes)
+  const RareString& selectorText() const { static const RareString none; return extras_ ? extras_->selectorText : none; }
+  CssRuleList* ruleList() const { return extras_ ? extras_->ruleList : nullptr; }
+  RegisteredProperty* registered() const { return extras_ ? extras_->registered.get() : nullptr; }
 
   std::string CssText() const;
   // What selectorText answers: the serialization of the selectors of a style rule, made when it is asked for (a page has tens of thousands of rules, which almost none is asked of).
@@ -283,6 +459,8 @@ struct CssRule : Quanta::DOMObject {
 
 // A rule taken out of its sheet or its parent rule: nothing holds it any more.
 void DetachRule(CssRule* rule);
+// The rules of the sheet (and of the sheets that import it) changed: see CssStyleSheet::rulesStamp.
+void TouchRules(CssStyleSheet* sheet);
 
 struct CssRuleList : Quanta::DOMObject {
   CssStyleSheet* ownerSheet = nullptr;
@@ -308,6 +486,16 @@ struct StyleSheetList : Quanta::DOMObject {
 };
 
 struct CssStyleSheet : Quanta::DOMObject {
+  // Another number each time its rules change (a rule put in or taken out, a selector or a block changed, the text parsed again, an import brought in), that no other sheet has had:
+  // what is worked out of the whole of its rules is kept with it while it is the same (see TouchRules).
+  uint64_t rulesStamp = NextRulesStamp();
+  static uint64_t NextRulesStamp() {
+    static uint64_t last = 0;
+    return ++last;
+  }
+  Quanta::Context* context = nullptr;  // its realm's (a rule's block is made with it: see CssRule::RuleStyle)
+  // The text the rules were parsed from: the blocks of its style rules are ranges of it until they are made (see DeclarationItems::SetPendingRange).
+  std::shared_ptr<const std::string> source;
   std::string type = "text/css";
   std::string href;           // absent (null) for an inline sheet: hasHref says which
   bool hasHref = false;
@@ -354,6 +542,8 @@ StyleSheetList* NewStyleSheetList(Quanta::Context& ctx, dom::Node* document);
 
 // Fills a sheet with the rules of `text`: "parse a CSS style sheet".
 void ParseSheetInto(Quanta::Context& ctx, CssStyleSheet* sheet, std::string_view text);
+// The same from a text that is kept elsewhere too (the network's copy of what it fetched): the sheet keeps that one as its source, not a copy of it.
+void ParseSheetInto(Quanta::Context& ctx, CssStyleSheet* sheet, std::shared_ptr<const std::string> text);
 // "parse a rule" for insertRule: the rule `text` is, or null when it is not one. `error` is the name of the
 // DOMException to throw ("SyntaxError", "HierarchyRequestError", "InvalidStateError") when it is.
 CssRule* ParseRuleText(Quanta::Context& ctx, std::string_view text, CssStyleSheet* sheet, CssRule* parent, size_t index, std::string& error);
@@ -374,6 +564,8 @@ bool NormalizePropertyName(std::string& name);
 // Checks the namespaces a selector list names against the sheet's @namespace rules (and drops the any-namespace prefix when no
 // default is declared); false if a prefix is not declared.
 bool ResolveNamespaces(SelectorList& list, const CssStyleSheet* sheet);
+// How many style rules have their selectors asleep (see CssRule::RuleSelectors).
+size_t SleepingRules();
 
 // ---- Loading ----
 
@@ -394,6 +586,7 @@ const SheetLoader& GetFontLoader();
 const SheetLoader& GetSheetLoader();
 // A sheet for a link element, made of the text at `address`.
 CssStyleSheet* NewLinkedSheet(Quanta::Context& ctx, dom::Element* link, const std::string& address, const std::string& text);
+CssStyleSheet* NewLinkedSheet(Quanta::Context& ctx, dom::Element* link, const std::string& address, std::shared_ptr<const std::string> text);
 
 // ---- Feature queries ----
 

@@ -212,7 +212,7 @@ void Write() {
       at = end == std::string::npos ? out.size() : end + 1;
       const std::string_view rest = line.substr(std::min(line.size(), std::strlen("[solar-memory] ") + role.size() + 1));
       const bool keep = rest.starts_with("----") || rest.starts_with("resident") || rest.starts_with("allocator") || rest.starts_with("C allocator") || rest.starts_with("script: collector's heap in use") ||
-                        rest.starts_with("style: sheets") || rest.starts_with("video: decoded") || rest.starts_with("held, by") || rest.starts_with("  of them") || rest.starts_with("not named, of its own") ||
+                        rest.starts_with("style: sheets") || rest.starts_with("style: the older") || rest.starts_with("video: decoded") || rest.starts_with("held, by") || rest.starts_with("  of them") || rest.starts_with("not named, of its own") ||
                         (rest.starts_with("  by ") && parts++ < 5) || (rest.starts_with("    in ") && functions++ < 8) || (rest.starts_with("  C allocator's blocks") && blocks++ < 5) || (rest.starts_with("  of Solar's") && solars++ < 6);
       if (keep) (kept += line) += '\n';
     }
@@ -387,6 +387,13 @@ void FillDocument(dom::Document* document) {
   Set("dom: attributes", c.attributeBytes, Pool::Malloc, c.attributes, "attributes");
   Set("style: boxes' styles", static_cast<double>(c.styles.size()) * sizeof(layout::BoxStyle), Pool::Malloc, c.styles.size(), "styles");
   Set("style: sheets", 0, Pool::Count, c.sheets, "sheets, " + std::to_string(c.rules) + " rules (their bytes are in what is not named)");
+  {
+    size_t elements = 0, pseudoStyles = 0;
+    std::string names;
+    css::OldEngineCounts(elements, pseudoStyles, names);
+    Set("style: the older cascade's styles", 0, Pool::Count, elements, "elements, " + std::to_string(pseudoStyles) + " styles of pseudo-elements" + (names.empty() ? "" : " (" + names + ")") +
+                                                                          " (what is not in a document and ::first-line and ::first-letter)");
+  }
   Set("layout: boxes", c.boxBytes, Pool::Malloc, c.boxes, "boxes in " + std::to_string(c.trees) + " trees");
   Set("layout: boxes' text", c.boxTextBytes, Pool::Malloc);
   Set("layout: lines", c.lineBytes, Pool::Malloc, c.lineItems, "line items");

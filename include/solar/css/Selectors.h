@@ -194,6 +194,34 @@ struct Specificity {
     return types < o.types;
   }
 };
+
+// A style rule's selectors while they sleep (see CssRule::RuleSelectors): what a rule set needs of each of them (see style::RuleSet::Add), in place of the selectors.
+struct alignas(8) SleepingSelectors {
+  // The lists of a rule set's index that a selector goes in (see style::RuleSet::PutByKey).
+  enum class List : uint8_t { Id, Class, Name, Attribute, Root };
+  struct Place {
+    dom::Name key;  // (none for Root)
+    List list;
+  };
+  struct One {
+    uint32_t specificity;  // packed as style::RuleSet::Selector keeps it
+    uint32_t signKey;  // style::Invalidation::KeyOf its last compound
+    bool pseudo;       // its last compound names a pseudo-element
+    bool keyed;        // it goes in the places; or among those for any element
+    uint8_t begin, count;  // its places
+  };
+  uint16_t count = 0, places = 0;
+  uint16_t preludeLength = 0;  // where the rule's prelude is in its sheet's text, to be parsed again from
+  uint32_t preludeOffset = 0;
+  One* Ones() { return reinterpret_cast<One*>(this + 1); }
+  const One* Ones() const { return reinterpret_cast<const One*>(this + 1); }
+  Place* Places() { return reinterpret_cast<Place*>(reinterpret_cast<char*>(this) + PlacesAt(count)); }
+  const Place* Places() const { return reinterpret_cast<const Place*>(reinterpret_cast<const char*>(this) + PlacesAt(count)); }
+  static size_t PlacesAt(size_t count) { return (sizeof(SleepingSelectors) + count * sizeof(One) + 7) & ~size_t{7}; }
+  static SleepingSelectors* Make(size_t count, size_t places);
+  static void Free(SleepingSelectors* summary);
+};
+
 Specificity SpecificityOf(const ComplexSelector& selector);
 
 // What a match needs to know that is not in the element.
