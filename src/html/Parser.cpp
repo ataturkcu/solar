@@ -6,6 +6,10 @@
 
 #include "solar/html/Parser.h"
 
+#include <cstdlib>
+
+#include "solar/dom/Damage.h"
+
 namespace solar::html {
 
 void ParseDocument(Quanta::Context& ctx, dom::Document* document, std::string_view markup, ScriptingMode scripting, std::vector<std::string>* errors, ScriptHandler scriptHandler, bool allowDeclarativeShadowRoots) {
@@ -69,6 +73,14 @@ dom::DocumentFragment* ParseFragment(Quanta::Context& ctx, dom::Element* context
   TreeBuilder builder(ctx, document, markup, scripting);
   builder.SetAllowDeclarativeShadowRoots(allowDeclarativeShadowRoots);
   builder.SetUpFragment(context, fragment);
+  // (What the parser does to the nodes it makes, put in the fragment's own tree, is nothing the style engine has to be told: none of them has a style, and each
+  // is stamped as it is put in a document's tree. Each attribute and each child of the templates of a page's custom elements was a look at what it could make stale.)
+  static const bool loud = std::getenv("SOLAR_FRAGMENT_CHANGES") != nullptr;
+  struct Quiet {
+    bool on;
+    explicit Quiet(bool o) : on(o) { if (on) ++dom::g_quietChanges; }
+    ~Quiet() { if (on) --dom::g_quietChanges; }
+  } quiet{!loud};
   builder.Run();
   if (errors) *errors = builder.Errors();
   return fragment;

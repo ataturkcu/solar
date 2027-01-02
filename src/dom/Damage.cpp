@@ -85,6 +85,7 @@ Element* ControlOfChange(Node* node) {
 }  // namespace
 
 void (*g_changeHook)(Node*, uint8_t) = nullptr;
+int g_quietChanges = 0;
 void (*g_insertHook)(Node*) = nullptr;
 void (*g_frameDocumentHook)(Element*) = nullptr;
 void (*g_commitHook)(bool viewChanged) = nullptr;
@@ -139,7 +140,7 @@ void NoteDamage(Node* node, uint8_t flags) {
   // The boxes of everything above are no good as they were either.
   NoteFlatTreeChange(node);
   if (DamageTracker* tracker = DamageOf(node)) tracker->Note(node, flags);
-  if (g_changeHook && node) g_changeHook(node, flags);
+  if (g_changeHook && node && !g_quietChanges) g_changeHook(node, flags);
 }
 
 void ForgetDamage(Node* node) {

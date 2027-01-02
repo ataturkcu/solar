@@ -37,6 +37,8 @@ struct DamageEntry {
 // animations give the element is another.
 extern void (*g_changeHook)(Node* node, uint8_t flags);
 extern void (*g_insertHook)(Node* node);
+// Set while the fragment parser builds its own nodes, all made by it and in no document's tree: what is told g_changeHook of them is told of nothing that has a style.
+extern int g_quietChanges;
 // Makes an iframe's initial about:blank document where it was left to be made when first asked for (set by the frames, html/Frames.cpp).
 extern void (*g_frameDocumentHook)(Element* iframe);
 // Set while the change of a node's children being told is one put at their end.
