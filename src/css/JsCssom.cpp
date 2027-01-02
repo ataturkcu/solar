@@ -364,7 +364,7 @@ Value MediaDelete(Context& ctx, Value t, qe::Args args, Value) {
 // ---- Rule lists ----
 
 CssRuleList* RuleListOf(Context& ctx, CssStyleSheet* sheet, CssRule* rule) {
-  CssRuleList*& cached = sheet ? sheet->ruleList : rule->ruleList;
+  CssRuleList*& cached = sheet ? sheet->ruleList : rule->ExtrasMut().ruleList;
   if (!cached) {
     cached = NewRuleList(ctx);
     cached->ownerSheet = sheet;
@@ -569,11 +569,11 @@ Value StyleRuleSetSelectorText(Context& ctx, Value t, qe::Args args, Value) {
   if (!list || !ResolveNamespaces(*list, self->parentSheet)) return qe::Undefined();
   // In place: the rules nested in this one hold the very list that & stands for.
   if (self->quick_) self->quick_->state = 0;
-  ++self->selectorsChanged;
-  self->compiled.reset();
+  ++self->ExtrasMut().selectorsChanged;
+  self->ForgetCompiled();
   if (self->selectors) *self->selectors = std::move(*list);
   else self->selectors = std::make_shared<SelectorList>(std::move(*list));
-  self->selectorText = RareString();
+  if (self->extras_) self->extras_->selectorText = RareString();
   NoteStyleChange();
   return qe::Undefined();
 }
@@ -646,18 +646,18 @@ Value RuleSupportsText(Context& ctx, Value t, qe::Args, Value) {
 
 Value PropertySyntax(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = ThisRuleOf(ctx, t, RuleKind::Property);
-  return self && self->registered ? qe::FromWtf8(ctx, self->registered->syntax) : qe::Undefined();
+  return self && self->registered() ? qe::FromWtf8(ctx, self->registered()->syntax) : qe::Undefined();
 }
 
 Value PropertyInherits(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = ThisRuleOf(ctx, t, RuleKind::Property);
-  return self && self->registered ? qe::FromBool(self->registered->inherits) : qe::Undefined();
+  return self && self->registered() ? qe::FromBool(self->registered()->inherits) : qe::Undefined();
 }
 
 Value PropertyInitialValue(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = ThisRuleOf(ctx, t, RuleKind::Property);
-  if (!self || !self->registered) return qe::Undefined();
-  return self->registered->initialValue ? qe::FromWtf8(ctx, *self->registered->initialValue) : qe::Null();
+  if (!self || !self->registered()) return qe::Undefined();
+  return self->registered()->initialValue ? qe::FromWtf8(ctx, *self->registered()->initialValue) : qe::Null();
 }
 
 Value RuleNamespaceUri(Context& ctx, Value t, qe::Args, Value) {
@@ -1123,7 +1123,7 @@ Value ElementStyle(Context& ctx, Value t, qe::Args, Value) {
   if (!self) return qe::Undefined();
   if (!self->X().inlineStyle) {
     CssDeclarations* declarations = NewDeclarations(ctx);
-    declarations->ownerElement = self;
+    declarations->SetOwnerElement(self);
     declarations->updatingAttribute = true;
     if (const dom::Attr* style = self->FindAttribute("", "style")) declarations->SetText(ctx, style->value);
     declarations->updatingAttribute = false;

@@ -34,7 +34,7 @@ struct MediaList;
 struct CssRuleList;
 
 // The kinds of rule. The first values are CSSRule.type's.
-enum class RuleKind {
+enum class RuleKind : uint8_t {
   Style = 1,
   Import = 3,
   Media = 4,
@@ -83,7 +83,7 @@ namespace solar::css {
 class DeclarationItems {
  public:
   using Vec = std::vector<DeclarationEntry>;
-  explicit DeclarationItems(CssDeclarations* owner) : owner_(owner) {}
+  explicit DeclarationItems(CssDeclarations*) {}  // (always the `items` of its block: see Owner)
   // What a block kept as text holds that the whole of the rules is looked at for (see PendingKind in Cssom.cpp).
   // (kContent: a content declaration, what ::before and ::after are made for; kForPseudo is that or a var(), which a shorthand may be pending on.)
   enum : uint8_t { kNotPlain = 1, kAnimation = 2, kForPseudo = 4, kStartsAnimation = 8, kContent = 16 };
@@ -126,7 +126,7 @@ class DeclarationItems {
 
  private:
   void Force() const;
-  CssDeclarations* owner_;
+  CssDeclarations* Owner() const;  // the block it is the items of (found from where it is in it, not kept: a block of a rule is a cell of 128 bytes and not 136)
   mutable std::unique_ptr<std::string> pending_;
   mutable Vec items_;
   mutable std::shared_ptr<const style::Block> compiled_;
@@ -138,16 +138,19 @@ class DeclarationItems {
 struct CssDeclarations : Quanta::DOMObject {
   DeclarationItems items{this};
   CssRule* parentRule = nullptr;
-  dom::Element* ownerElement = nullptr;  // for the style attribute
   bool readonly = false;                  // computed style
   bool updatingAttribute = false;
   // getComputedStyle's: the element the values are the computed ones of, read when they are asked for.
   // Only those objects have it, so it is made for them and the others keep one pointer.
+  // (With the element of a style attribute: what few blocks have, apart, so that a block of a rule is a cell of 128 bytes and not 160.)
   struct Computed {
     dom::Element* element = nullptr;
     Quanta::Context* context = nullptr;
     std::string pseudo;   // "before", "after"...: the style of the pseudo-element
+    dom::Element* owner = nullptr;  // the style attribute's element
   };
+  dom::Element* ownerElement() const { return computed_ ? computed_->owner : nullptr; }
+  void SetOwnerElement(dom::Element* element) { if (element || computed_) ComputedMut().owner = element; }
   dom::Element* computedElement() const { return computed_ ? computed_->element : nullptr; }
   Quanta::Context* computedContext() const { return computed_->context; }
   const std::string& computedPseudo() const { return computed_->pseudo; }
@@ -202,14 +205,12 @@ struct MediaList : Quanta::DOMObject {
 };
 
 struct CssRule : Quanta::DOMObject {
-  RuleKind kind = RuleKind::Style;
   CssRule* parentRule = nullptr;
   CssStyleSheet* parentSheet = nullptr;
 
   // Style rule, page rule, font-face, keyframe, counter-style, property, nested declarations: a block of declarations.
   CssDeclarations* style = nullptr;
-  // Style rule: its selector list as written (serialized), and parsed. Page rule: the selector text.
-  RareString selectorText;  // (a page rule's; a style rule's is made from `selectors` when it is asked for: SelectorTextOf)
+  // Style rule: its selector list, parsed (its text is made from it when it is asked for: SelectorTextOf). A page rule's selector text is among the extras.
   std::shared_ptr<SelectorList> selectors;
   // What a style rule needs of an element at the least, one key (an id, a class or a type) for each of its selectors: worked out when it is first looked at, and kept
   // beside the rule (seventy-three bytes in every rule of a page that has tens of thousands, whether or not anything has looked).
@@ -218,17 +219,73 @@ struct CssRule : Quanta::DOMObject {
     std::vector<uint64_t> markers;  // and the pseudo-element each selector ends in (0: none)
     std::vector<std::vector<uint64_t>> ancestors;  // for each selector, the keys the elements around the one it is for must have
     uint8_t state = 0;  // 0: not worked out; 1: every selector has a key; 2: some has none
+    // `selectors` compiled, one for each, for the rule sets (a sheet that many shadow trees adopt is in a set for each of them): made when an element first looks at the rule.
+    std::shared_ptr<const std::vector<style::CompiledSelector>> compiled;
   };
-  std::unique_ptr<Quick> quick_;
-  Quick& QuickMut() { if (!quick_) quick_ = std::make_unique<Quick>(); return *quick_; }
+  mutable std::unique_ptr<Quick> quick_;
+  Quick& QuickMut() const { if (!quick_) quick_ = std::make_unique<Quick>(); return *quick_; }
+  std::shared_ptr<const std::vector<style::CompiledSelector>>& Compiled() const { return QuickMut().compiled; }
+  void ForgetCompiled() { if (quick_) quick_->compiled.reset(); }
   const std::vector<uint64_t>& quickKeys() const { static const std::vector<uint64_t> none; return quick_ ? quick_->keys : none; }
   const std::vector<uint64_t>& quickMarkers() const { static const std::vector<uint64_t> none; return quick_ ? quick_->markers : none; }
   const std::vector<std::vector<uint64_t>>& quickAncestors() const { static const std::vector<std::vector<uint64_t>> none; return quick_ ? quick_->ancestors : none; }
   uint8_t quickState() const { return quick_ ? quick_->state : 0; }
   // Grouping rules (media, supports, layer, container, scope, starting-style, style rules with nested rules,
-  // keyframes, page rules with margin rules): the rules in them.
-  std::vector<CssRule*> rules;
-  CssRuleList* ruleList = nullptr;
+  // keyframes, page rules with margin rules): the rules in them. (One pointer where there are none, as for nearly every style rule: the rules of a big site are tens of
+  // thousands, and a rule is a cell of the heap's size classes, where 24 bytes less made it 128 and not 160.)
+  class RuleChildren {
+   public:
+    using Vec = std::vector<CssRule*>;
+    RuleChildren() = default;
+    RuleChildren(const RuleChildren& other) : v_(other.v_ && !other.v_->empty() ? std::make_unique<Vec>(*other.v_) : nullptr) {}
+    RuleChildren& operator=(const RuleChildren& other) {
+      if (this != &other) v_ = other.v_ && !other.v_->empty() ? std::make_unique<Vec>(*other.v_) : nullptr;
+      return *this;
+    }
+    RuleChildren& operator=(Vec other) {
+      v_ = other.empty() ? nullptr : std::make_unique<Vec>(std::move(other));
+      return *this;
+    }
+    operator const Vec&() const { return Get(); }
+    const Vec& Get() const { return v_ ? *v_ : Empty(); }
+    Vec& Mut() {
+      if (!v_) v_ = std::make_unique<Vec>();
+      return *v_;
+    }
+    bool empty() const { return !v_ || v_->empty(); }
+    size_t size() const { return v_ ? v_->size() : 0; }
+    CssRule* operator[](size_t i) const { return (*v_)[i]; }
+    CssRule*& operator[](size_t i) { return (*v_)[i]; }
+    CssRule* front() const { return v_->front(); }
+    CssRule* back() const { return v_->back(); }
+    Vec::const_iterator begin() const { return Get().begin(); }
+    Vec::const_iterator end() const { return Get().end(); }
+    Vec::iterator begin() { return v_ ? v_->begin() : Empty().begin(); }
+    Vec::iterator end() { return v_ ? v_->end() : Empty().end(); }
+    void push_back(CssRule* rule) { Mut().push_back(rule); }
+    // (By the place: an iterator taken while there were none is of the empty list, not of the one made for the rule.)
+    Vec::iterator insert(Vec::const_iterator at, CssRule* rule) {
+      const auto place = at - Get().begin();
+      Vec& list = Mut();
+      return list.insert(list.begin() + place, rule);
+    }
+    Vec::iterator erase(Vec::const_iterator at) { return Mut().erase(at); }
+    Vec::iterator erase(Vec::const_iterator from, Vec::const_iterator to) {
+      if (from == to) return begin() + (from - Get().begin());
+      return Mut().erase(from, to);
+    }
+    void clear() { v_.reset(); }
+    void reserve(size_t n) { if (n) Mut().reserve(n); }
+    void shrink_to_fit() { if (v_) v_->shrink_to_fit(); }
+
+   private:
+    static Vec& Empty() {
+      static Vec none;
+      return none;
+    }
+    std::unique_ptr<Vec> v_;
+  };
+  RuleChildren rules;
   // Media rule, import rule: the media; import rule: the address and the sheet it brought in.
   MediaList* media = nullptr;
   // What a few kinds of rule have and a style rule does not (the layer of an import or a layer rule, the conditions of an import, a supports rule and a container rule, the
@@ -243,6 +300,10 @@ struct CssRule : Quanta::DOMObject {
     RareString prefix, namespaceUri;  // namespace rule
     RareString name;            // keyframes rule, property rule, counter-style, layer block: the name. Keyframe rule: the key text
     RareString prelude;         // the prelude of a rule this module keeps as written (container, scope, page): its serialization
+    RareString selectorText;    // a page rule's selector text
+    CssRuleList* ruleList = nullptr;  // cssRules, once script has asked for it
+    std::unique_ptr<RegisteredProperty> registered;  // a property rule: what it registers, if it is a valid one
+    uint32_t selectorsChanged = 0;
   };
   std::unique_ptr<Extras> extras_;
   Extras& ExtrasMut() { if (!extras_) extras_ = std::make_unique<Extras>(); return *extras_; }
@@ -259,18 +320,19 @@ struct CssRule : Quanta::DOMObject {
   const RareString& prelude() const { static const RareString none; return extras_ ? extras_->prelude : none; }
   CssStyleSheet* importedSheet() const { return extras_ ? extras_->importedSheet : nullptr; }
   // Scope rule: <scope-start> and <scope-end> (none: absent).
+  RuleKind kind = RuleKind::Style;  // (beside the other small ones: a page has tens of thousands of rules)
   bool isNested = false;  // a style rule inside another
-  uint32_t selectorsChanged = 0;  // how many times script has given a style rule other selectors
-  // `selectors` compiled, one for each, for the rule sets: a sheet that many shadow trees adopt is in a set for each of them.
-  mutable std::shared_ptr<const std::vector<style::CompiledSelector>> compiled;
+  // How many times script has given a style rule other selectors.
+  uint32_t selectorsChanged() const { return extras_ ? extras_->selectorsChanged : 0; }
   // No other rule has had it: what is kept of a rule is not taken for one that came to the same address.
   static uint32_t NextSerial() {
     static uint32_t last = 0;
     return ++last;
   }
   const uint32_t serial = NextSerial();
-  // A property rule: what it registers, if it is a valid one.
-  std::unique_ptr<RegisteredProperty> registered;  // (made for the rule that registers one: of a rule in a hundred it is a hundred and fifty bytes)
+  const RareString& selectorText() const { static const RareString none; return extras_ ? extras_->selectorText : none; }
+  CssRuleList* ruleList() const { return extras_ ? extras_->ruleList : nullptr; }
+  RegisteredProperty* registered() const { return extras_ ? extras_->registered.get() : nullptr; }
 
   std::string CssText() const;
   // What selectorText answers: the serialization of the selectors of a style rule, made when it is asked for (a page has tens of thousands of rules, which almost none is asked of).

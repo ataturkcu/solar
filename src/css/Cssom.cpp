@@ -6,6 +6,8 @@
 
 #include <chrono>
 #include "solar/css/Cssom.h"
+
+#include <cstddef>
 #include "solar/style/Block.h"
 #include "solar/css/Descriptors.h"
 
@@ -176,7 +178,7 @@ std::string CssDeclarations::BaseUrl() const {
   for (const CssRule* rule = parentRule; rule; rule = rule->parentRule) {
     if (rule->parentSheet) return rule->parentSheet->baseUrl;
   }
-  if (ownerElement && ownerElement->nodeDocument) return dom::DocumentBaseUri(ownerElement->nodeDocument);
+  if (ownerElement() && ownerElement()->nodeDocument) return dom::DocumentBaseUri(ownerElement()->nodeDocument);
   return "";
 }
 
@@ -225,6 +227,13 @@ const style::Block& DeclarationItems::Compiled() const {
 }
 
 // The declarations a block was given as text (see DeclarationItems): records of a letter for the priority, the name, \x1f, the value, apart by \x1e.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+CssDeclarations* DeclarationItems::Owner() const {
+  return reinterpret_cast<CssDeclarations*>(reinterpret_cast<char*>(const_cast<DeclarationItems*>(this)) - offsetof(CssDeclarations, items));
+}
+#pragma clang diagnostic pop
+
 void DeclarationItems::Force() const {
   if (!pending_) return;
   const std::unique_ptr<std::string> text = std::move(pending_);
@@ -233,7 +242,7 @@ void DeclarationItems::Force() const {
     const size_t stop = end == std::string::npos ? text->size() : end;
     const bool important = (*text)[at] == 'i';
     const size_t split = text->find('\x1f', at + 1);
-    if (split != std::string::npos && split < stop) owner_->Apply(text->substr(at + 1, split - at - 1), text->substr(split + 1, stop - split - 1), important);
+    if (split != std::string::npos && split < stop) Owner()->Apply(text->substr(at + 1, split - at - 1), text->substr(split + 1, stop - split - 1), important);
     at = stop + 1;
   }
 }
@@ -418,7 +427,7 @@ std::string CssDeclarations::Serialize() const {
 }
 
 void CssDeclarations::SetText(Context& ctx, std::string_view text) {
-  if (ownerElement && (text.find("transition") != std::string_view::npos || text.find("animation") != std::string_view::npos)) SnapshotComputedValues(ctx, ownerElement);
+  if (ownerElement() && (text.find("transition") != std::string_view::npos || text.find("animation") != std::string_view::npos)) SnapshotComputedValues(ctx, ownerElement());
   items = ParseDeclarationList(text);
   Changed(ctx);
 }
@@ -432,7 +441,7 @@ bool CssDeclarations::Set(Context& ctx, const std::string& propertyName, const s
     return true;
   }
   if (!NormalizePropertyName(name)) return false;
-  if (ownerElement && (name.rfind("transition", 0) == 0 || name.rfind("animation", 0) == 0)) SnapshotComputedValues(ctx, ownerElement);
+  if (ownerElement() && (name.rfind("transition", 0) == 0 || name.rfind("animation", 0) == 0)) SnapshotComputedValues(ctx, ownerElement());
   if (!Apply(name, value, important)) return false;
   Changed(ctx);
   return true;
@@ -474,10 +483,10 @@ std::string CssDeclarations::Remove(Context& ctx, const std::string& propertyNam
 
 void CssDeclarations::Changed(Context& ctx) {
   items.Forget();
-  if (ownerElement && !updatingAttribute) {
+  if (ownerElement() && !updatingAttribute) {
     // The style attribute is an attribute of the element: the change of it is that element's alone.
     updatingAttribute = true;
-    dom::SetAttribute(ctx, ownerElement, "style", Serialize());
+    dom::SetAttribute(ctx, ownerElement(), "style", Serialize());
     updatingAttribute = false;
   } else if (parentRule) {
     NoteStyleChange();  // (declarations that belong to no rule and no element, a scratch one, are of nothing that style has)
@@ -486,7 +495,7 @@ void CssDeclarations::Changed(Context& ctx) {
 
 void CssDeclarations::Visit(Quanta::Visitor& visitor) {
   visitor.Mark(parentRule);
-  visitor.Mark(ownerElement);
+  visitor.Mark(ownerElement());
   visitor.Mark(computedElement());
 }
 
@@ -760,7 +769,7 @@ void CssRule::Visit(Quanta::Visitor& visitor) {
   visitor.Mark(parentSheet);
   visitor.Mark(style);
   for (CssRule* rule : rules) visitor.Mark(rule);
-  visitor.Mark(ruleList);
+  visitor.Mark(ruleList());
   visitor.Mark(media);
   visitor.Mark(importedSheet());
 }
@@ -833,7 +842,7 @@ std::string CssRule::CssText() const {
     }
     case RuleKind::Page: {
       std::string body = style ? style->Serialize() : "";
-      return "@page " + (selectorText.empty() ? "" : selectorText + " ") + "{" + (body.empty() ? " }" : " " + body + " }");
+      return "@page " + (selectorText().empty() ? "" : selectorText().str() + " ") + "{" + (body.empty() ? " }" : " " + body + " }");
     }
     case RuleKind::Keyframes: {
       // A name that is not an identifier, or is one that the syntax reserves, is written as a string.
@@ -1400,7 +1409,7 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
     if (!selectors || !ResolveNamespaces(*selectors, sheet)) return nullptr;
     rule = NewRule(ctx, RuleKind::Style);
     rule->selectors = std::make_shared<SelectorList>(std::move(*selectors));
-    rule->selectorText = RareString();
+    if (rule->extras_) rule->extras_->selectorText = RareString();
     rule->parentRule = parent;
     rule->parentSheet = sheet;
     rule->isNested = parent != nullptr;
@@ -1455,7 +1464,7 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
   } else if (name == "page") {
     if (!syntax.hasBlock) return nullptr;
     rule = NewRule(ctx, RuleKind::Page);
-    rule->selectorText = SerializeTrimmed(syntax.prelude);
+    rule->ExtrasMut().selectorText = SerializeTrimmed(syntax.prelude);
     rule->style = DeclarationsFrom(ctx, ParseBlockContents(syntax.block), rule);
   } else if (name == "keyframes" || name == "-webkit-keyframes") {
     if (!syntax.hasBlock) return nullptr;
@@ -1527,7 +1536,7 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
     if (!registration) return nullptr;
     rule = NewRule(ctx, RuleKind::Property);
     rule->ExtrasMut().name = prelude[0].token.value;
-    rule->registered = std::make_unique<RegisteredProperty>(*registration);
+    rule->ExtrasMut().registered = std::make_unique<RegisteredProperty>(*registration);
     NotePropertyRule();
     CssDeclarations* declarations = NewDeclarations(ctx);
     declarations->parentRule = rule;
@@ -1751,7 +1760,7 @@ void SetFontLoader(SheetLoader loader) { g_fontLoader = std::move(loader); }
 const SheetLoader& GetFontLoader() { return g_fontLoader ? g_fontLoader : g_sheetLoader; }
 
 std::string InsertRule(Context& ctx, CssStyleSheet* sheet, CssRule* parent, std::string_view text, uint32_t index, uint32_t& result) {
-  std::vector<CssRule*>& list = parent ? parent->rules : sheet->rules;
+  std::vector<CssRule*>& list = parent ? parent->rules.Mut() : sheet->rules;
   if (index > list.size()) return "IndexSizeError";
   std::string error;
   struct ParsingBase {
@@ -1783,7 +1792,7 @@ void ForgetSheet(CssRule* rule) {
 
 std::string CssRule::SelectorTextOf() const {
   if (kind == RuleKind::Style && selectors) return SerializeSelectorList(*selectors);
-  return selectorText.str();
+  return selectorText().str();
 }
 
 void DetachRule(CssRule* rule) {
@@ -1792,7 +1801,7 @@ void DetachRule(CssRule* rule) {
 }
 
 std::string DeleteRule(Context&, CssStyleSheet* sheet, CssRule* parent, uint32_t index) {
-  std::vector<CssRule*>& list = parent ? parent->rules : sheet->rules;
+  std::vector<CssRule*>& list = parent ? parent->rules.Mut() : sheet->rules;
   if (index >= list.size()) return "IndexSizeError";
   // A namespace rule cannot be removed while rules other than imports and namespaces follow it.
   if (list[index]->kind == RuleKind::Namespace) {

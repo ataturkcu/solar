@@ -324,7 +324,7 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
   mix(rule.rule->serial);
   mix(reinterpret_cast<uintptr_t>(selectors.selectors.get()));
   // (Its own, or those of a rule its & stands for.)
-  for (const css::CssRule* up = rule.rule; up; up = up->parentRule) mix(up->selectorsChanged);
+  for (const css::CssRule* up = rule.rule; up; up = up->parentRule) mix(up->selectorsChanged());
   mix(rule.rule->style ? rule.rule->style->items.Generation() : 0);
   mix(static_cast<uint64_t>(rule.layer));
   mix(rule.starting);
@@ -339,13 +339,14 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
 const CompiledSelector& RuleSet::CompiledOf(const Selector& selector) const {
   if (!selector.compiled) {
     const css::CssRule& selectors = *selector.from;
-    if (!selectors.compiled) {
+    std::shared_ptr<const std::vector<CompiledSelector>>& compiled = selectors.Compiled();
+    if (!compiled) {
       auto all = std::make_shared<std::vector<CompiledSelector>>();
       all->reserve(selectors.selectors->size());
       for (const css::ComplexSelector& each : *selectors.selectors) all->emplace_back(each);
-      selectors.compiled = std::move(all);
+      compiled = std::move(all);
     }
-    selector.compiled = std::shared_ptr<const CompiledSelector>(selectors.compiled, &(*selectors.compiled)[selector.which]);
+    selector.compiled = std::shared_ptr<const CompiledSelector>(compiled, &(*compiled)[selector.which]);
   }
   return *selector.compiled;
 }
