@@ -79,6 +79,7 @@ T* Make(Context& ctx, Proto which) {
 
 CssStyleSheet* NewStyleSheet(Context& ctx) {
   CssStyleSheet* sheet = Make<CssStyleSheet>(ctx, kSheet);
+  sheet->context = &ctx;
   sheet->media = NewMediaList(ctx);
   sheet->media->ownerSheet = sheet;
   sheet->NoteWrite();
@@ -581,7 +582,7 @@ Value StyleRuleSetSelectorText(Context& ctx, Value t, qe::Args args, Value) {
 Value RuleStyle(Context& ctx, Value t, qe::Args, Value) {
   CssRule* self = This<CssRule>(ctx, t);
   if (!self) return qe::Undefined();
-  return self->style ? qe::FromObject(self->style) : qe::Null();
+  return self->style ? qe::FromObject(self->style.Get()) : qe::Null();
 }
 
 Value RuleSetStyle(Context& ctx, Value t, qe::Args args, Value) {

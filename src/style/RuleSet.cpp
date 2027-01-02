@@ -325,7 +325,7 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
   mix(reinterpret_cast<uintptr_t>(selectors.selectors.get()));
   // (Its own, or those of a rule its & stands for.)
   for (const css::CssRule* up = rule.rule; up; up = up->parentRule) mix(up->selectorsChanged());
-  mix(rule.rule->style ? rule.rule->style->items.Generation() : 0);
+  mix(rule.rule->style.Generation());
   mix(static_cast<uint64_t>(rule.layer));
   mix(rule.starting);
   for (const int first : {rule.container, rule.scope}) {
@@ -388,7 +388,8 @@ void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const
     if (pseudo && rule.style) {
       // (Looked at without the declarations being made: a rule left as text says whether it has a content declaration. A var() in it gives no content: no shorthand
       // but all, which is never left as text, has content in it.)
-      if (rule.style->items.Pending()) selectors_.back().content = rule.style->items.PendingFlags() & css::DeclarationItems::kContent;
+      if (rule.style.Pending()) selectors_.back().content = rule.style.PendingFlags() & css::DeclarationItems::kContent;
+      else if (rule.style.IsRange()) selectors_.back().content = false;  // (an empty block)
       else selectors_.back().content = std::any_of(rule.style->items.begin(), rule.style->items.end(), [](const css::DeclarationEntry& e) { return e.name == "content" || e.name == "all"; });
       if (selectors_.back().content) ++contentSelectors_;
     }

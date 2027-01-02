@@ -4877,15 +4877,15 @@ bool DirtyKeysOfRules(const std::vector<CssRule*>& rules, std::unordered_set<uin
 bool MentionsAny(const std::vector<CssRule*>& rules, const std::vector<std::string>& names, int depth) {
   if (depth > 8) return true;
   for (const CssRule* rule : rules) {
-    if (rule->style && rule->style->items.Pending()) {
+    if (rule->style && rule->style.Pending()) {
       // (Kept as text: a name in it is in the text, whether it is set or read. A plain one has none.)
-      if (!rule->style->items.Lazy()) {
-        const std::string& text = *rule->style->items.PendingText();
+      if (!rule->style.Lazy()) {
+        const std::string_view text = rule->style.PendingText();
         for (const std::string& name : names) {
           if (text.find(name) != std::string::npos) return true;
         }
       }
-    } else if (rule->style) {
+    } else if (rule->style && !rule->style.IsRange()) {
       for (const DeclarationEntry& entry : rule->style->items) {
         for (const std::string& name : names) {
           if (entry.name == name || entry.value.find(name) != std::string::npos) return true;
@@ -5839,7 +5839,8 @@ void NotePseudoKeysOfRules(const std::vector<CssRule*>& rules, std::unordered_ma
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
       bool declares = !rule->rules.empty() || !rule->style;  // (what is nested may give one)
-      if (rule->style && rule->style->items.Pending()) declares = declares || (rule->style->items.PendingFlags() & DeclarationItems::kForPseudo);  // (kept as text: see PendingKind)
+      if (rule->style && rule->style.Pending()) declares = declares || (rule->style.PendingFlags() & DeclarationItems::kForPseudo);  // (kept as text: see PendingKind)
+      else if (rule->style.IsRange()) {}  // (an empty block)
       else if (rule->style) for (const DeclarationEntry& entry : rule->style->items) if (entry.name == "content" || entry.name == "all" || !entry.pendingShorthand.empty()) { declares = true; break; }
       NotePseudoKeys(*rule->selectors, out, declares);
     }
@@ -6008,14 +6009,14 @@ void CollectAnimationRules(const std::vector<CssRule*>& rules, std::vector<const
   for (const CssRule* rule : rules) {
     switch (rule->kind) {
       case RuleKind::Style:
-        if (rule->style && DeclaresAnimationProperty(*rule->style)) {
+        if (rule->style && (rule->style.IsRange() ? (rule->style.PendingFlags() & DeclarationItems::kStartsAnimation) != 0 : DeclaresAnimationProperty(*rule->style))) {
           if (nested) usable = false;
           else out.push_back(rule);
         }
         CollectAnimationRules(rule->rules, out, usable, true, depth + 1);
         break;
       case RuleKind::NestedDeclarations:
-        if (rule->style && DeclaresAnimationProperty(*rule->style)) usable = false;
+        if (rule->style && (rule->style.IsRange() ? (rule->style.PendingFlags() & DeclarationItems::kStartsAnimation) != 0 : DeclaresAnimationProperty(*rule->style))) usable = false;
         break;
       case RuleKind::Media: case RuleKind::Supports: case RuleKind::Container: case RuleKind::LayerBlock: case RuleKind::StartingStyle:
         CollectAnimationRules(rule->rules, out, usable, nested, depth + 1);
