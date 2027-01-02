@@ -561,11 +561,27 @@ ComponentValues ParseComponentValues(const std::vector<Token>& tokens) {
 ComponentValues ParseComponentValues(std::string_view text) {
   // The values of declarations are the same ones again and again (0px, auto, none, a color, and the one text three times for one property): what is made of a short text is kept.
   if (text.size() > 160) return ParseComponentValues(Tokenize(text));
+  // (Kept up to about 2 MB, not 20,000 texts: a page that writes its elements' style from its scripts, a position or a size a frame, has a new text each time, and the
+  // kept ones came to tens of megabytes that were asked for once.)
   thread_local std::unordered_map<std::string, ComponentValues> kept;
+  thread_local size_t keptBytes = 0;
   const auto found = kept.find(std::string(text));
   if (found != kept.end()) return found->second;
-  if (kept.size() > 20000) kept.clear();
   ComponentValues parsed = ParseComponentValues(Tokenize(text));
+  const auto footprint = [](const auto& self, const ComponentValues& values) -> size_t {
+    size_t bytes = values.capacity() * sizeof(ComponentValue);
+    for (const ComponentValue& value : values) {
+      if (value.token.value.capacity() > 15) bytes += value.token.value.capacity() + 1;
+      if (!value.children.empty()) bytes += self(self, value.children);
+    }
+    return bytes;
+  };
+  const size_t bytes = 64 + text.size() + footprint(footprint, parsed);
+  if (keptBytes + bytes > (size_t{2} << 20)) {
+    kept.clear();
+    keptBytes = 0;
+  }
+  keptBytes += bytes;
   kept.emplace(std::string(text), parsed);
   return parsed;
 }
