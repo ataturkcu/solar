@@ -133,7 +133,7 @@ bool PureSelector(const css::ComplexSelector& selector, bool pointerAndFocus) {
         case SimpleSelector::Kind::Is:
         case SimpleSelector::Kind::Where:
         case SimpleSelector::Kind::Nesting:
-          if (!pureList(simple.list)) return false;
+          if (!pureList(simple.R().list)) return false;
           break;
         case SimpleSelector::Kind::Pseudo:
           if (pointerAndFocus && (simple.pseudo == css::PseudoClass::Hover || simple.pseudo == css::PseudoClass::Active || simple.pseudo == css::PseudoClass::Focus ||
@@ -154,7 +154,7 @@ CompiledSelector::CompiledSelector(const css::ComplexSelector& selector) : sourc
     for (const SimpleSelector& simple : compound.simples) {
       Test test;
       test.simple = &simple;
-      const bool anyNamespace = !simple.namespaceUri && !simple.namespaceName;
+      const bool anyNamespace = !simple.R().namespaceUri && !simple.R().namespaceName;
       if (simple.kind == SimpleSelector::Kind::Class) {
         test.code = Test::Code::Class;
         test.hash = HashOf(simple.name.str());

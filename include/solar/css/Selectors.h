@@ -104,19 +104,43 @@ struct SimpleSelector {
   PseudoClass pseudo = PseudoClass::Root;
   bool fromEnd = false;
   bool ofType = false;
-  // :nth-*: matches positions a*n + b (n >= 0).
-  int a = 0;
-  int b = 0;
   // The name of a type, class, id or attribute (case as written), or of a pseudo-element.
   // (Kept once for the whole process, as the names of elements and attributes are: a selector was 224 bytes, and a page has a hundred thousand of them.)
   dom::Name name;
-  // A type's or an attribute's namespace: "*" any, "" none, or absent for "any, as no default is declared".
-  OptionalName namespaceName;
-  // The namespace the prefix (or the default namespace) stands for, once a style sheet has said which: what is matched against.
-  OptionalName namespaceUri;
   RareString value;  // an attribute selector's
-  RareStrings languages;
-  std::shared_ptr<std::vector<ComplexSelector>> list;  // the arguments of :not(), :is(), :where(), :has(), :nth-child(... of S)
+  // What few selectors have, apart (a selector was 72 bytes with these in it, and a big site's style sheets have a hundred thousand of them: a class, a type or an id, with none of it).
+  struct Rare {
+    // :nth-*: matches positions a*n + b (n >= 0).
+    int a = 0;
+    int b = 0;
+    // A type's or an attribute's namespace: "*" any, "" none, or absent for "any, as no default is declared".
+    OptionalName namespaceName;
+    // The namespace the prefix (or the default namespace) stands for, once a style sheet has said which: what is matched against.
+    OptionalName namespaceUri;
+    RareStrings languages;
+    std::shared_ptr<std::vector<ComplexSelector>> list;  // the arguments of :not(), :is(), :where(), :has(), :nth-child(... of S)
+  };
+  const Rare& R() const {
+    static const Rare none;
+    return rare_ ? *rare_ : none;
+  }
+  Rare& W() {
+    if (!rare_) rare_ = std::make_unique<Rare>();
+    return *rare_;
+  }
+  SimpleSelector() = default;
+  SimpleSelector(const SimpleSelector& other)
+      : kind(other.kind), op(other.op), caseMode(other.caseMode), pseudo(other.pseudo), fromEnd(other.fromEnd), ofType(other.ofType), name(other.name), value(other.value),
+        rare_(other.rare_ ? std::make_unique<Rare>(*other.rare_) : nullptr) {}
+  SimpleSelector(SimpleSelector&&) noexcept = default;
+  SimpleSelector& operator=(const SimpleSelector& other) {
+    if (this != &other) *this = SimpleSelector(other);
+    return *this;
+  }
+  SimpleSelector& operator=(SimpleSelector&&) noexcept = default;
+
+ private:
+  std::unique_ptr<Rare> rare_;
 };
 
 struct CompoundSelector {

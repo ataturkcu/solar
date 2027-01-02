@@ -135,8 +135,8 @@ void Invalidation::Simple(const css::SimpleSelector& simple, At at) {
     else AddChildren(at.parent, static_cast<uint8_t>(reach | (at.reach & kAll)), at.subject, at.compound);
   };
   const auto inside = [&](At in) {
-    if (!simple.list) return;
-    for (const css::ComplexSelector& selector : *simple.list) {
+    if (!simple.R().list) return;
+    for (const css::ComplexSelector& selector : *simple.R().list) {
       // (In a :has() a selector of its own with a combinator can look above what the :has() is on: from there a change can be anywhere.)
       if (in.has && at.has && selector.compounds.size() > 1) {
         Walk(selector, At{kAll, 0});
@@ -157,9 +157,9 @@ void Invalidation::Simple(const css::SimpleSelector& simple, At at) {
       Anchor& anchor = anchors_[at.compound];
       anchor.from.Add(at.reach, at.subject, at.sibling);
       children_[0].Add(kHas, at.subject, at.sibling);
-      if (!simple.list) break;
+      if (!simple.R().list) break;
       At in{at.reach, at.subject, 0, at.sibling, true};
-      for (const css::ComplexSelector& selector : *simple.list) {
+      for (const css::ComplexSelector& selector : *simple.R().list) {
         const auto sibling = [](css::Combinator c) { return c == css::Combinator::NextSibling || c == css::Combinator::SubsequentSibling; };
         anchor.beside = anchor.beside || sibling(selector.leading) || std::any_of(selector.combinators.begin(), selector.combinators.end(), sibling);
         Walk(selector, in);

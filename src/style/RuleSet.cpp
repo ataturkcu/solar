@@ -410,7 +410,7 @@ bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint
     else if (simple.kind == SimpleSelector::Kind::Type) name = &simple;
     else if (simple.kind == SimpleSelector::Kind::Attribute) attribute = &simple;
     else if (simple.kind == SimpleSelector::Kind::Pseudo && simple.pseudo == css::PseudoClass::Root) root = true;
-    else if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.list && !simple.list->empty()) choice = &simple;
+    else if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) choice = &simple;
   }
   // (An HTML element has its name and its attributes' names in lower case, another as it was written.)
   const auto both = [&](std::unordered_map<std::string_view, std::vector<uint32_t>>& map, const dom::Name& written) {
@@ -429,7 +429,7 @@ bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint
   else if (choice) {
     // (One of these: the selector is looked at by whatever any of them asks for, if each asks for something.)
     Index tried;
-    for (const css::ComplexSelector& each : *choice->list) {
+    for (const css::ComplexSelector& each : *choice->R().list) {
       if (each.compounds.empty() || !PutByKey(tried, each.compounds.back(), at)) return false;
     }
     const auto take = [](std::unordered_map<std::string_view, std::vector<uint32_t>>& into, const std::unordered_map<std::string_view, std::vector<uint32_t>>& from) {
