@@ -15,6 +15,7 @@
 #include "solar/css/Selectors.h"
 #include "solar/css/Tokenizer.h"
 #include "solar/dom/NodeBindingsInternal.h"
+#include "solar/style/Selector.h"
 
 namespace solar::css {
 
@@ -55,6 +56,37 @@ const std::string* OnlyId(const SelectorList& list) {
   const CompoundSelector& compound = selector.compounds.front();
   if (compound.simples.size() != 1 || compound.simples.front().kind != SimpleSelector::Kind::Id) return nullptr;
   return &compound.simples.front().name.str();
+}
+
+// The class of a selector that is nothing but `.class`, or null.
+const std::string* OnlyClass(const SelectorList& list) {
+  if (list.size() != 1) return nullptr;
+  const ComplexSelector& selector = list.front();
+  if (selector.compounds.size() != 1 || !selector.combinators.empty() || selector.relative || selector.implicitNesting || selector.hideNesting) return nullptr;
+  const CompoundSelector& compound = selector.compounds.front();
+  if (compound.simples.size() != 1 || compound.simples.front().kind != SimpleSelector::Kind::Class) return nullptr;
+  return &compound.simples.front().name.str();
+}
+
+// Calls `f` with each element below `root` that has the class, in the order of the tree, until it answers false: as `.class` matches outside quirks (where a class
+// is matched without case), with the classes of each element as style keeps them split and hashed (style::AtomsOf), the hash asked before the text. (Through the
+// matcher of any selector each of the 70,000 elements of a code view cost some 140 instructions: of a step that moves a highlighted line, the half that was not
+// style and layout.)
+template <class F>
+void EachWithClass(dom::Node* root, const std::string& name, F&& f) {
+  uint32_t hash = 2166136261u;  // (as AtomsOf hashes a class)
+  for (const char c : name) hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  for (dom::Node* node = root->NextInTree(root); node; node = node->NextInTree(root)) {
+    if (!node->IsElement()) continue;
+    dom::Element* element = static_cast<dom::Element*>(node);
+    const style::ElementAtoms& atoms = style::AtomsOf(element);
+    for (const style::ElementAtoms::Class& c : atoms.List()) {
+      if (c.hash == hash && c.length == name.size() && atoms.Classes().compare(c.start, c.length, name) == 0) {
+        if (!f(element)) return;
+        break;
+      }
+    }
+  }
 }
 
 // The elements of the tree of `self` that have the id, below it, in the order of the tree, found by the index of the ids of the document: for a node whose tree is the document's, and
@@ -125,6 +157,14 @@ Value QuerySelector(Context& ctx, Value t, qe::Args args, Value) {
     std::vector<dom::Element*> found;
     if (ElementsWithId(self, *id, context.quirks, found)) return found.empty() ? qe::Null() : qe::FromObject(found.front());
   }
+  if (const std::string* name = OnlyClass(*list); name && !context.quirks) {
+    dom::Element* first = nullptr;
+    EachWithClass(self, *name, [&](dom::Element* element) {
+      first = element;
+      return false;
+    });
+    return first ? qe::FromObject(first) : qe::Null();
+  }
   std::vector<dom::Element*> roots;
   if (IdScopedRoots(self, *list, context.quirks, roots)) {
     for (dom::Element* root : roots) {
@@ -155,6 +195,13 @@ Value QuerySelectorAll(Context& ctx, Value t, qe::Args args, Value) {
       found.assign(elements.begin(), elements.end());
       return qe::FromObject(dom::NewStaticNodeList(ctx, std::move(found)));
     }
+  }
+  if (const std::string* name = OnlyClass(*list); name && !context.quirks) {
+    EachWithClass(self, *name, [&](dom::Element* element) {
+      found.push_back(element);
+      return true;
+    });
+    return qe::FromObject(dom::NewStaticNodeList(ctx, std::move(found)));
   }
   std::vector<dom::Element*> roots;
   if (IdScopedRoots(self, *list, context.quirks, roots)) {
