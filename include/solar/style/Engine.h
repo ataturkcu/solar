@@ -204,6 +204,12 @@ class Engine {
   void Stamp(const dom::Element* element, Which which, const std::shared_ptr<const Invalidation::Keys>& keys, uint64_t now);
   static void Put(ElementStyleSlot& slot, Which which, const std::shared_ptr<const Invalidation::Keys>& keys, uint64_t now);
   const RuleSet* Rules(dom::Node* tree, bool host);
+  // The same, kept for the trees asked of while nothing that could change them did (the rules, where nodes are, what owns sheets, the view): a shadow tree's
+  // were looked for again at each ask, as for each of the ::before and ::after of each element of a page of custom elements.
+  const RuleSet* RulesKept(dom::Node* tree, bool host);
+  std::unordered_map<uintptr_t, const RuleSet*> keptRules_;  // by the tree's address, with the host bit
+  uint64_t keptRulesVersion_ = 0, keptRulesLink_ = 0, keptRulesOwners_ = 0;
+  bool keptRulesView_ = false;
 
   Sources sources_;
   ChangeSink sink_;
@@ -229,6 +235,9 @@ class Engine {
   uint64_t recalced_ = 0;  // what it was when every style was last brought up to date
   uint64_t everything_ = 1;  // what it was when anything anywhere was last to be looked at
   void MarkDirty(const dom::Element* element, bool underneath);
+  // (Where MarkDirty may stop going up: at one marked after these, the tree above it is as it was when it was marked, and marked since the pass. See there.)
+  uint64_t markFloor_ = 0, markLink_ = ~uint64_t(0);
+  bool markView_ = false;
   bool recalcing_ = false;
   // The keys of the elements last asked about in a pass (those above an element are asked again for each element under them): the element, its attributes' count of changes,
   // the pass, and the keys.
@@ -261,7 +270,8 @@ class Engine {
   struct Identity {
     const Identity* parent;
     size_t hash;
-    bool inDocument;  // its tree is the document's
+    bool inDocument;  // its tree is the document's, or it is in a shadow tree whose host's is
+    bool crossed;     // a child of a shadow root: its parent is the host's identity
     // The names and attributes, as two hashes of their text made by two unrelated functions (128 bits: two that differ coming out the same is not a thing to
     // plan for; the text itself was most of what a page's identities took, the attribute values of tens of thousands of elements over again).
     uint64_t first, second;

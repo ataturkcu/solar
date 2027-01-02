@@ -273,6 +273,25 @@ const RuleSet* Engine::Rules(dom::Node* tree, bool host) {
   return set;
 }
 
+const RuleSet* Engine::RulesKept(dom::Node* tree, bool host) {
+  static const bool off = std::getenv("SOLAR_NO_KEPT_RULES") != nullptr;
+  if (off || (!host && tree->IsDocument())) return Rules(tree, host);
+  const uint64_t link = dom::LinkVersion(), owners = dom::SheetOwnersVersion(), version = sources_.version();  // (the rules' own version: a set may be made anew for it)
+  const bool view = dom::InCommittedView();
+  if (keptRulesVersion_ != version || keptRulesLink_ != link || keptRulesOwners_ != owners || keptRulesView_ != view || keptRules_.size() > 8192) {
+    keptRules_.clear();
+    keptRulesVersion_ = version;
+    keptRulesLink_ = link;
+    keptRulesOwners_ = owners;
+    keptRulesView_ = view;
+  }
+  const uintptr_t key = reinterpret_cast<uintptr_t>(tree) | (host ? 1 : 0);  // (a node is not at an odd address)
+  if (const auto found = keptRules_.find(key); found != keptRules_.end()) return found->second;
+  const RuleSet* set = Rules(tree, host);
+  keptRules_.emplace(key, set);
+  return set;
+}
+
 const AncestorFilter& Engine::FilterAbove(const dom::Element* element) {
   static const AncestorFilter nothing;
   if (filtersAt_ != clock_ || filtersView_ != dom::InCommittedView()) {
@@ -363,15 +382,20 @@ const Engine::Identity* Engine::IdentityIn(const dom::Element* element, const Ru
   }
   const dom::Node* up = dom::ParentOf(element);
   const Identity* parent = nullptr;
-  bool inDocument = false;
+  bool inDocument = false, crossed = false;
   if (up && up->IsDocument()) inDocument = true;
   else if (up && up->IsElement()) {
     parent = IdentityIn(static_cast<const dom::Element*>(up), rules, byClock);
     inDocument = parent->inDocument;
+  } else if (up && up->IsFragment() && static_cast<const dom::DocumentFragment*>(up)->isShadowRoot && static_cast<const dom::DocumentFragment*>(up)->host) {
+    // (Under a shadow root, the host above it: what the rules of the shadow tree can ask, :host(), :host-context(), is of the host and those above it.)
+    parent = IdentityIn(static_cast<const dom::DocumentFragment*>(up)->host, rules, byClock);
+    inDocument = parent->inDocument;
+    crossed = true;
   }
   if (atoms && atoms->identity && atoms->identityEpoch == identityEpoch_) {
     const Identity* kept = static_cast<const Identity*>(atoms->identity);
-    if (kept->parent == parent && kept->inDocument == inDocument) return kept;
+    if (kept->parent == parent && kept->inDocument == inDocument && kept->crossed == crossed) return kept;
   }
   static std::string text;
   text.clear();
@@ -428,7 +452,7 @@ const Engine::Identity* Engine::IdentityIn(const dom::Element* element, const Ru
     }
     text.push_back(value ? '\x1e' : '\x1d');
   }
-  const uint64_t first = std::hash<std::string_view>()(text);
+  const uint64_t first = std::hash<std::string_view>()(text) ^ (crossed ? 0x8f1bbcdc5a827999ull : 0);  // (a child of a shadow root is not one of its host)
   // (A second hash of another making, eight bytes at a step: the byte at a time of before was most of the cost of an identity.)
   uint64_t second = 0x9e3779b97f4a7c15ull ^ text.size();
   {
@@ -450,13 +474,13 @@ const Engine::Identity* Engine::IdentityIn(const dom::Element* element, const Ru
   const Identity*& head = identities_[hash];
   const Identity* found = nullptr;
   for (const Identity* each = head; each; each = each->next) {
-    if (each->parent == parent && each->inDocument == inDocument && each->first == first && each->second == second) {
+    if (each->parent == parent && each->inDocument == inDocument && each->crossed == crossed && each->first == first && each->second == second) {
       found = each;
       break;
     }
   }
   if (!found) {
-    found = head = &identityStore_.emplace_back(Identity{parent, hash, inDocument, first, second, head});
+    found = head = &identityStore_.emplace_back(Identity{parent, hash, inDocument, crossed, first, second, head});
     ++identityCount_;
   }
   if (atoms) {
@@ -539,15 +563,27 @@ std::shared_ptr<const ComputedStyle> Engine::Match(dom::Element* element, const 
   const Identity* identity = nullptr;
   const RuleSet* documentSet = nullptr;
   size_t sharingKey = 0;
+  // (And in a shadow tree that has no rules of its own, for one that no rule from outside it can be for (::part): what it is matched by is the user agent's. The
+  // parts of each of the hundreds of custom elements of a page of videos and comments, alike to each other, each matched for itself.)
+  static const bool noShadowSharing = std::getenv("SOLAR_NO_SHADOW_SHARING") != nullptr;
+  dom::Node* shadowTree = nullptr;
   if (!noSharing && !context.pseudoElement && !context.scope && !context.host && !starting && sources_.agentState && element->nodeDocument && !element->ShadowRootInView() &&
       !dom::AssignedSlotOf(element) && element->AnimatedValuesInView().empty()) {
-    SharingFresh();
-    identity = IdentityOf(element);
-    if (!identity->inDocument) identity = nullptr;
+    if (dom::HasShadowTrees()) {
+      dom::Node* tree = element;
+      while (dom::ParentOf(tree)) tree = dom::ParentOf(tree);
+      if (!tree->IsDocument()) shadowTree = tree;
+    }
+    if (!shadowTree || (!noShadowSharing && shadowTree->IsFragment() && static_cast<dom::DocumentFragment*>(shadowTree)->isShadowRoot && !RulesKept(shadowTree, false) &&
+                        !element->FindAttribute("part"))) {
+      SharingFresh();
+      identity = IdentityOf(element);
+      if (!identity->inDocument) identity = nullptr;
+    }
   }
   static std::vector<uint8_t> agentNow;
   if (identity) {
-    documentSet = Rules(element->nodeDocument, false);
+    documentSet = shadowTree ? nullptr : Rules(element->nodeDocument, false);
     sharingKey = identity->hash ^ (std::hash<const void*>()(parent.get()) * 31);
     const auto range = sharing_.equal_range(sharingKey);
     bool agentAsked = false;
@@ -688,7 +724,7 @@ std::shared_ptr<const ComputedStyle> Engine::Match(dom::Element* element, const 
   static const size_t impureMax = [] { const char* e = std::getenv("SOLAR_SHARE_IMPURE_MAX"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(256); }();
   constexpr size_t kImpureHeld = 262144;
   if (!askedHere && !askedMaking && !notes.other && notes.impure.size() <= impureMax && sharingImpure_ + notes.impure.size() <= kImpureHeld && !made->Moving() &&
-      documentSet == Rules(element->nodeDocument, false)) {
+      documentSet == (shadowTree ? Rules(shadowTree, false) : Rules(element->nodeDocument, false))) {
     notes.impure.shrink_to_fit();
     SharedMatch kept{identity, std::move(parent), made, documentSet, std::move(notes.impure), {}};
     kept.anchor = PointerAnchor(element, kept.anchorSelf);
@@ -1143,9 +1179,26 @@ bool Engine::AnyContentRule(dom::Element* element, bool inDocument) {
   dom::Node* tree = element;
   if (inDocument && !walk && !dom::HasShadowTrees() && element->nodeDocument) tree = element->nodeDocument;
   else while (dom::ParentOf(tree)) tree = dom::ParentOf(tree);
-  if (const RuleSet* set = Rules(tree, false); set && set->MayGiveContent(element)) return true;
-  // (A host and a slotted element take rules from other trees: not looked into.)
-  return element->ShadowRootInView() || dom::AssignedSlotOf(element) || (tree->IsFragment() && element->FindAttribute("part"));
+  if (const RuleSet* set = RulesKept(tree, false); set && set->MayGiveContent(element)) return true;
+  // (A host and a slotted element take rules from other trees: those of its shadow tree, and of the trees of the slots it is in. Only whether any of them gives
+  // a pseudo-element content is asked: the two pseudo-elements of each element of a page of custom elements were matched at each restyle.)
+  static const bool hostsAlways = std::getenv("SOLAR_CONTENT_HOSTS_ALWAYS") != nullptr;
+  if (tree->IsFragment() && element->FindAttribute("part")) return true;
+  const auto anyIn = [&](dom::Node* root, bool host) {
+    const RuleSet* rules = RulesKept(root, host);
+    return rules && rules->AnyContent();
+  };
+  if (dom::Node* shadow = element->ShadowRootInView()) {
+    if (hostsAlways || anyIn(shadow, true) || anyIn(shadow, false)) return true;
+  }
+  int depth = 0;
+  for (const dom::Node* slotted = element; const dom::Element* slot = dom::AssignedSlotOf(slotted); slotted = slot) {
+    if (hostsAlways || ++depth > 8) return true;
+    dom::Node* root = const_cast<dom::Element*>(slot);
+    while (dom::ParentOf(root)) root = dom::ParentOf(root);
+    if (anyIn(root, false)) return true;
+  }
+  return false;
 }
 
 std::shared_ptr<const ComputedStyle> Engine::PseudoStyleOf(dom::Element* element, const std::string& pseudo) {
@@ -1259,10 +1312,21 @@ void Engine::MarkDirty(const dom::Element* element, bool underneath) {
   ElementStyleSlot* slot = SlotOf(element);
   if (!slot) return;
   if (underneath) slot->stamped = stamps_;
+  // (One marked since the pass, and since the tree last changed where nodes are, has all above it marked since the pass too: the walk up stops there. It went to
+  // the top for each of the 20000 stamps of a step of a page of cards.)
+  const uint64_t link = dom::LinkVersion();
+  const bool view = dom::InCommittedView();
+  if (link != markLink_ || view != markView_) {
+    markLink_ = link;
+    markView_ = view;
+    markFloor_ = stamps_ - 1;
+  }
+  static const bool full = std::getenv("SOLAR_MARK_DIRTY_FULL") != nullptr;
+  const uint64_t floor = full ? stamps_ - 1 : std::max(recalced_, markFloor_);
   for (const dom::Element* at = element; at; at = Above(at)) {
     ElementStyleSlot* of = SlotOf(at);
     if (!of) continue;
-    if (of->dirty == stamps_) break;
+    if (of->dirty > floor) break;
     of->dirty = stamps_;
   }
 }
@@ -1318,6 +1382,7 @@ void Engine::ApplyHas(dom::Element* element, bool inside) {
 }
 
 void Engine::Committed(bool viewChanged) {
+  markLink_ = ~uint64_t(0);  // (what is above an element in the view may be other now: see MarkDirty)
   // (In a walk that only reads styles (QuietCommits), where nothing the view shows changed and nothing was matched from it that waits, what was found good is good:
   // the commit is only of what the styles made before marked. See dom::CommitPending.)
   if (!viewChanged && quietCommits_ > 0 && uncommitted_.empty() && !allUncommitted_) return;
@@ -1368,6 +1433,15 @@ void Engine::Changed(dom::Node* node, uint8_t flags) {
   // (Something asked for a style may have changed since: what was found good is looked at again.)
   ++clock_;
   if (node->IsElement() && static_cast<dom::Element*>(node)->IsHtml("meta")) outsideStale_ = true;
+  // (An element in no tree, with nothing under it and no style made, has nothing a change of it could make stale: no siblings, nothing above, nothing below. It is
+  // stamped as it is put in a tree (Inserted). The parser gives each element it makes its attributes so, and each was looked at as a change: a tenth of the time
+  // of the parsing of a page's custom elements' templates.)
+  static const bool changedAlways = std::getenv("SOLAR_CHANGED_ALWAYS") != nullptr;
+  if (!changedAlways && !(flags & dom::kDamageStyleSheets) && node->IsElement() && !node->parentNode && !node->firstChild) {
+    const dom::Element* element = static_cast<const dom::Element*>(node);
+    const ElementStyleSlot* slot = SlotOf(element);
+    if ((!slot || !slot->computed) && !element->Shadow()) return;
+  }
   if (flags & dom::kDamageStyleSheets) {
     documentRulesAt_ = 0;
     Everything();

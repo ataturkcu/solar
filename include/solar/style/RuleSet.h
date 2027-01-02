@@ -78,6 +78,8 @@ class RuleSet {
   bool SelectorPointerPure(uint32_t selector) const { return CompiledOf(selectors_[selector]).PointerPure(); }
   // Whether a rule that can be for a pseudo-element of the element, going by its id, classes and name, declares `content`.
   bool MayGiveContent(const dom::Element* element) const;
+  // Whether any of its rules gives a pseudo-element content.
+  bool AnyContent() const { return contentSelectors_ != 0; }
   // What the set is made of, one entry for each selector of each rule, in order: a number that is another when the rule, its declarations, its layer or what it is
   // in are, and the key its subject must have (0: any element, or one that is not found by a key).
   struct Entry {
