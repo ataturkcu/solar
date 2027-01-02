@@ -204,7 +204,7 @@ struct alignas(8) SleepingSelectors {
     List list;
   };
   struct One {
-    Specificity specificity;
+    uint32_t specificity;  // packed as style::RuleSet::Selector keeps it
     uint32_t signKey;  // style::Invalidation::KeyOf its last compound
     bool pseudo;       // its last compound names a pseudo-element
     bool keyed;        // it goes in the places; or among those for any element

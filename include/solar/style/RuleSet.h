@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -109,15 +110,22 @@ class RuleSet {
     bool starting;  // in an @starting-style: for the style an element comes from
   };
   struct Selector {
+    Selector(uint32_t rule, uint32_t which, const css::CssRule* from, std::nullptr_t, const css::Specificity& specificity)
+        : rule(rule), which(static_cast<uint16_t>(which)), from(from), specificity_(Pack(specificity)) {}
+    Selector(uint32_t rule, uint32_t which, const css::CssRule* from, std::nullptr_t, uint32_t packed) : rule(rule), which(static_cast<uint16_t>(which)), from(from), specificity_(packed) {}
     uint32_t rule;  // in rules_
-    uint32_t which;  // of the selectors of `from`
-    const css::CssRule* from;  // the rule whose selectors it is one of (a nested rule's own, or the rule its & stands for)
-    // (One of the rule's, which all the sets share: made when an element first looks at it. Of the tens of thousands of rules of a big page, most are never looked at: each of
-    // them was a compiled selector of some two hundred bytes.)
-    mutable std::shared_ptr<const CompiledSelector> compiled;
-    css::Specificity specificity;
+    uint16_t which;  // of the selectors of `from`
     bool content = false;  // (of a pseudo-element's rule) it declares content
+    const css::CssRule* from;  // the rule whose selectors it is one of (a nested rule's own, or the rule its & stands for)
+    css::Specificity Specificity() const { return {specificity_ >> 21, (specificity_ >> 10) & 2047, specificity_ & 1023}; }
+
+    // (Twenty-four bytes: one for each selector of the tens of thousands of a big page. The counts are kept to 2047 ids and classes and 1023 types.)
+    static uint32_t Pack(const css::Specificity& s) { return (std::min<uint32_t>(s.ids, 2047) << 21) | (std::min<uint32_t>(s.classes, 2047) << 10) | std::min<uint32_t>(s.types, 1023); }
+
+   private:
+    uint32_t specificity_;
   };
+
   const CompiledSelector& CompiledOf(const Selector& selector) const;
   // A selector that ends in ::slotted() or ::part(): what is before it, and its argument.
   struct Reaching {

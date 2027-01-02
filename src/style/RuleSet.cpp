@@ -344,19 +344,18 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
   signedBy_.push_back(static_cast<uint32_t>(rules_.size() - 1));
 }
 
+// (One of the rule's, which all the sets share: made when an element first looks at the rule. Of the tens of thousands of rules of a big page, most are never looked at: each of
+// them was a compiled selector of some two hundred bytes.)
 const CompiledSelector& RuleSet::CompiledOf(const Selector& selector) const {
-  if (!selector.compiled) {
-    const css::CssRule& selectors = *selector.from;
-    std::shared_ptr<const std::vector<CompiledSelector>>& compiled = selectors.Compiled();
-    if (!compiled) {
-      auto all = std::make_shared<std::vector<CompiledSelector>>();
-      all->reserve(selectors.selectors->size());
-      for (const css::ComplexSelector& each : *selectors.selectors) all->emplace_back(each);
-      compiled = std::move(all);
-    }
-    selector.compiled = std::shared_ptr<const CompiledSelector>(compiled, &(*compiled)[selector.which]);
+  const css::CssRule& selectors = *selector.from;
+  std::shared_ptr<const std::vector<CompiledSelector>>& compiled = selectors.Compiled();
+  if (!compiled) {
+    auto all = std::make_shared<std::vector<CompiledSelector>>();
+    all->reserve(selectors.selectors->size());
+    for (const css::ComplexSelector& each : *selectors.selectors) all->emplace_back(each);
+    compiled = std::move(all);
   }
-  return *selector.compiled;
+  return (*compiled)[selector.which];
 }
 
 void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const Place& place) {
@@ -390,6 +389,7 @@ void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const
       (last.back().name == "slotted" ? slotted_ : parts_).push_back(std::move(reaching));
       continue;
     }
+    if (&selector - selectors.selectors->data() > UINT16_MAX) break;  // (a list of more than sixty-five thousand: the rest are not looked at)
     features_.Add(selector);
     Sign(rules_.back(), selectors, Invalidation::KeyOf(selector.compounds.back()));
     const auto at = static_cast<uint32_t>(selectors_.size());
@@ -535,7 +535,7 @@ css::SleepingSelectors* RuleSet::Summarize(const css::SelectorList& list) {
   for (size_t i = 0; i < list.size(); ++i) {
     const css::ComplexSelector& selector = list[i];
     css::SleepingSelectors::One& one = summary->Ones()[i];
-    one.specificity = css::SpecificityOf(selector);
+    one.specificity = Selector::Pack(css::SpecificityOf(selector));
     one.signKey = Invalidation::KeyOf(selector.compounds.back());
     one.pseudo = false;
     for (const SimpleSelector& simple : selector.compounds.back().simples) one.pseudo = one.pseudo || simple.kind == SimpleSelector::Kind::PseudoElement;
@@ -707,20 +707,20 @@ void RuleSet::Match(const dom::Element* element, const css::MatchContext& contex
         if (above && !CompiledOf(selector).CanMatch(*above)) continue;
         const bool yes = CompiledOf(selector).Matches(element, context);
         if (!CompiledOf(selector).Pure()) notes->impure.push_back({at, yes});
-        if (yes && holds(rule.container)) matched(selector.rule, selector.specificity, UINT32_MAX);
+        if (yes && holds(rule.container)) matched(selector.rule, selector.Specificity(), UINT32_MAX);
         continue;
       }
     }
     if (above && !CompiledOf(selector).CanMatch(*above)) continue;
     if (rule.starting && !starting) continue;
     if (rule.scope < 0) {
-      if (CompiledOf(selector).Matches(element, context) && holds(rule.container)) matched(selector.rule, selector.specificity, UINT32_MAX);
+      if (CompiledOf(selector).Matches(element, context) && holds(rule.container)) matched(selector.rule, selector.Specificity(), UINT32_MAX);
       continue;
     }
     for (const auto& [root, distance] : rootsOf(rule.scope)) {
       css::MatchContext scoped = context;
       scoped.scope = root;
-      if (CompiledOf(selector).Matches(element, scoped) && holds(rule.container)) matched(selector.rule, selector.specificity, distance);
+      if (CompiledOf(selector).Matches(element, scoped) && holds(rule.container)) matched(selector.rule, selector.Specificity(), distance);
     }
   }
   if (bare_.empty()) return;
