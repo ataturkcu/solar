@@ -573,6 +573,7 @@ Value StyleRuleSetSelectorText(Context& ctx, Value t, qe::Args args, Value) {
   ++self->ExtrasMut().selectorsChanged;
   TouchRules(self->parentSheet);
   self->ForgetCompiled();
+  self->preludeReach = 0;  // (its prelude is not what its selectors are any more: they do not sleep again)
   if (self->selectors) *self->selectors = std::move(*list);
   else self->selectors = std::make_shared<SelectorList>(std::move(*list));
   if (self->extras_) self->extras_->selectorText = RareString();
