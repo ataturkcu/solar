@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -1244,9 +1245,11 @@ void InsertImpl(Node* node, Node* parent, Node* child, bool suppress) {
   if (nodes.empty()) return;
   // (The nodes of a fragment are taken out of it first and put in after: in between only this list holds them, and what the removal runs (a reaction of a custom element, a hook)
   // can let the collector go by: they are kept alive for the collector here.)
-  qe::ValueList keep;
+  // (Made only then: a list the collector knows of costs thousands of instructions to let go of, and most insertions are of one node.)
+  std::optional<qe::ValueList> keep;
   if (node->IsFragment()) {
-    for (Node* n : nodes) keep.Append(qe::FromObject(n));
+    keep.emplace();
+    for (Node* n : nodes) keep->Append(qe::FromObject(n));
   }
   Node* previous = child ? child->previousSibling : parent->lastChild;
   if (child && HasLiveRanges()) RangesBeforeInsert(parent, static_cast<uint32_t>(child->IndexInParent()), static_cast<uint32_t>(nodes.size()));
