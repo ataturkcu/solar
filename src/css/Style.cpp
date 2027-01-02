@@ -575,11 +575,14 @@ void WorkOutQuickKeys(CssRule& rule) {
   ++g_quickKeyed;
   if (rule.kind == RuleKind::Media || rule.kind == RuleKind::Supports) { WorkOutGroupKeys(rule); return; }
   CssRule::Quick& q = rule.QuickMut();
-  q.state = rule.selectors && KeysOf(*rule.selectors, q.keys, q.markers) ? 1 : 2;
+  // (Selectors that sleep are looked at and left asleep.)
+  std::optional<SelectorList> scratch;
+  const SelectorList* list = rule.selectors ? &rule.selectors.Peek(scratch) : nullptr;
+  q.state = list && KeysOf(*list, q.keys, q.markers) ? 1 : 2;
   if (q.state == 2) { q.keys.clear(); q.markers.clear(); }
   q.ancestors.clear();
-  if (rule.selectors) {
-    for (const ComplexSelector& selector : *rule.selectors) {
+  if (list) {
+    for (const ComplexSelector& selector : *list) {
       q.ancestors.emplace_back();
       AncestorKeysOf(selector, q.ancestors.back());
     }
@@ -1921,34 +1924,6 @@ void CollectAncestorKeys(const SelectorList& list, AncestorKeys& out) {
   }
 }
 
-void CollectRuleKeys(const std::vector<CssRule*>& rules, AncestorKeys& out, int depth) {
-  if (depth > 12) {
-    out.everything = true;
-    return;
-  }
-  for (const CssRule* rule : rules) {
-    switch (rule->kind) {
-      case RuleKind::Style:
-        if (rule->selectors) {
-          CollectAncestorKeys(*rule->selectors, out);
-          if (!rule->rules.empty()) AddAllKeys(*rule->selectors, out);  // (what is nested in it is under what it is for)
-        }
-        CollectRuleKeys(rule->rules, out, depth + 1);
-        break;
-      case RuleKind::Media: case RuleKind::Supports: case RuleKind::Container: case RuleKind::LayerBlock: case RuleKind::StartingStyle:
-        CollectRuleKeys(rule->rules, out, depth + 1);
-        break;
-      case RuleKind::Scope: out.everything = true; break;
-      case RuleKind::Import:
-        if (rule->importedSheet()) CollectRuleKeys(rule->importedSheet()->rules, out, depth + 1);
-        break;
-      default: break;
-    }
-  }
-}
-
-uint64_t SheetsSignature(const std::vector<CssStyleSheet*>& sheets);
-
 // What is worked out of the whole of a sheet's rules, kept with the sheet while its rules are the same (its rulesStamp): a page that adds one style element after another
 // had every rule of every sheet looked at again for each, and the rules of a sheet that is not parsed yet into its selectors (see CssRule) are not made for it.
 template <class T>
@@ -1964,6 +1939,41 @@ struct SheetDigests {
     return kept.insert_or_assign(sheet, std::make_pair(sheet->rulesStamp, std::move(made))).first->second.second;
   }
 };
+
+void CollectRuleKeys(const std::vector<CssRule*>& rules, AncestorKeys& out, int depth) {
+  if (depth > 12) {
+    out.everything = true;
+    return;
+  }
+  for (const CssRule* rule : rules) {
+    switch (rule->kind) {
+      case RuleKind::Style:
+        if (rule->selectors) {
+          std::optional<SelectorList> scratch;  // (selectors that sleep are looked at and left asleep)
+          const SelectorList& list = rule->selectors.Peek(scratch);
+          CollectAncestorKeys(list, out);
+          if (!rule->rules.empty()) AddAllKeys(list, out);  // (what is nested in it is under what it is for)
+        }
+        CollectRuleKeys(rule->rules, out, depth + 1);
+        break;
+      case RuleKind::Media: case RuleKind::Supports: case RuleKind::Container: case RuleKind::LayerBlock: case RuleKind::StartingStyle:
+        CollectRuleKeys(rule->rules, out, depth + 1);
+        break;
+      case RuleKind::Scope: out.everything = true; break;
+      case RuleKind::Import:
+        if (rule->importedSheet()) CollectRuleKeys(rule->importedSheet()->rules, out, depth + 1);
+        break;
+      default: break;
+    }
+  }
+}
+
+const AncestorKeys& AncestorDigestOf(const CssStyleSheet* sheet) {
+  static SheetDigests<AncestorKeys> digests;
+  return digests.Of(sheet, [&](AncestorKeys& keys) { CollectRuleKeys(sheet->rules, keys, 0); });
+}
+
+uint64_t SheetsSignature(const std::vector<CssStyleSheet*>& sheets);
 
 void MergeKeys(AncestorKeys& into, const AncestorKeys& from) {
   into.everything = into.everything || from.everything;
@@ -1989,9 +1999,8 @@ const AncestorKeys& AncestorKeysOf(dom::Document* document) {
   if (forDocument != document || forVersion != version) {
     all = AncestorKeys();
     MergeKeys(all, ua);
-    static SheetDigests<AncestorKeys> digests;
     for (const CssStyleSheet* sheet : *sheets) {
-      if (!sheet->disabled) MergeKeys(all, digests.Of(sheet, [&](AncestorKeys& keys) { CollectRuleKeys(sheet->rules, keys, 0); }));
+      if (!sheet->disabled) MergeKeys(all, AncestorDigestOf(sheet));
     }
     forDocument = document;
     forVersion = version;
@@ -3136,8 +3145,11 @@ bool SameDeclared(const style::Declared& now, const DeclarationEntry& old) {
 
 // The new path as a whole: what reaches the element from its trees, the user agent's rules, its style attribute and hints, into the new cascade; and for each
 // property the same has to win as in the old one.
+void MaybeSleepRules(const std::vector<CssStyleSheet*>& sheets);
+
 const style::RuleSet* EngineRules(dom::Node* tree, bool host, Quanta::Context* ctx, const MediaEnvironment& media) {
   std::vector<CssStyleSheet*> sheets = SheetsOfTree(tree, ctx);
+  MaybeSleepRules(sheets);
   // (Alternate sheets are off: those with a title that is not the preferred set's.)
   const dom::Document* document = tree->IsDocument() ? static_cast<const dom::Document*>(tree) : tree->nodeDocument;
   if (document && document->hasPreferredSheetSet) {
@@ -5351,8 +5363,10 @@ void ScanRules(const std::vector<CssRule*>& rules, SelectorFeatures& f, int dept
   if (depth > 12) { f.dynamic = true; return; }
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
-      ScanList(*rule->selectors, f);
-      if (!rule->rules.empty() && HasStateIn(*rule->selectors)) {
+      std::optional<SelectorList> scratch;
+      const SelectorList& list = rule->selectors.Peek(scratch);  // (one that sleeps asks for no state: it gives no compound to be held)
+      ScanList(list, f);
+      if (!rule->rules.empty() && HasStateIn(list)) {
         f.stateAncestor = true;  // (what is nested in it is of it)
         f.stateUnknown = true;
       }
@@ -5567,9 +5581,11 @@ void NoteAboveKeysOfRules(const std::vector<CssRule*>& rules, ShareFeatures& out
   if (depth > 12) { out.aboveAny = true; return; }
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
+      std::optional<SelectorList> scratch;
+      const SelectorList& list = rule->selectors.Peek(scratch);
       // (What a rule with rules nested in it is for is above what they are for.)
       const bool above = !rule->rules.empty() && rule->kind != RuleKind::Media;
-      for (const ComplexSelector& selector : *rule->selectors) NoteAboveKeys(selector, above, out);
+      for (const ComplexSelector& selector : list) NoteAboveKeys(selector, above, out);
     }
     if (rule->kind == RuleKind::Scope) out.aboveAny = true;
     if (out.aboveAny) return;
@@ -5582,10 +5598,12 @@ void NoteStructureKeysOfRules(const std::vector<CssRule*>& rules, ShareFeatures&
   if (depth > 12) { out.structureAny = true; return; }
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
-      NoteStructureKeys(*rule->selectors, out);
+      std::optional<SelectorList> scratch;
+      const SelectorList& list = rule->selectors.Peek(scratch);
+      NoteStructureKeys(list, out);
       if (!rule->rules.empty() && rule->kind != RuleKind::Media) {
         // (A style rule with rules inside it: they are nested in it, and what they are for is told by it as well.)
-        for (const ComplexSelector& selector : *rule->selectors) if (ComplexAsksStructure(selector)) { out.structureAny = true; return; }
+        for (const ComplexSelector& selector : list) if (ComplexAsksStructure(selector)) { out.structureAny = true; return; }
       }
     }
     if (rule->kind == RuleKind::Scope) { out.structureAny = true; return; }
@@ -5602,7 +5620,8 @@ void NotePositionKeysOfRules(const std::vector<CssRule*>& rules, ShareFeatures& 
   }
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
-      NotePositionKeys(*rule->selectors, out);
+      std::optional<SelectorList> scratch;
+      NotePositionKeys(rule->selectors.Peek(scratch), out);
     }
     if (rule->kind == RuleKind::Scope) {
       if (std::getenv("SOLAR_STYLE_DEBUG") && !out.positionAny) std::fprintf(stderr, "a scope rule\n");
@@ -5614,6 +5633,20 @@ void NotePositionKeysOfRules(const std::vector<CssRule*>& rules, ShareFeatures& 
 }
 
 }  // namespace
+
+const SelectorFeatures& FeatureDigestOf(const CssStyleSheet* sheet) {
+  static SheetDigests<SelectorFeatures> digests;
+  return digests.Of(sheet, [&](SelectorFeatures& made) { ScanRules(sheet->rules, made, 0); });
+}
+
+const ShareFeatures& ShareDigestOf(const CssStyleSheet* sheet) {
+  static SheetDigests<ShareFeatures> digests;
+  return digests.Of(sheet, [&](ShareFeatures& made) {
+    NotePositionKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, made, 0);
+    NoteStructureKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, made, 0);
+    NoteAboveKeysOfRules(const_cast<CssStyleSheet*>(sheet)->rules, made, 0);
+  });
+}
 
 uint64_t SheetsVersion() { return g_authorVersion; }
 uint64_t LayoutSheetsVersion() { return g_layoutSheetsVersion; }
@@ -5773,22 +5806,14 @@ StyleReuse StyleReuseFor(dom::Document* document) {
   }
   SelectorFeatures f = incremental ? entry.features : SelectorFeatures();
   const std::vector<const CssStyleSheet*> looked = incremental ? extra : std::vector<const CssStyleSheet*>(sheets.begin(), sheets.end());
-  static SheetDigests<SelectorFeatures> featureDigests;
-  for (const CssStyleSheet* sheet : looked) MergeFeatures(f, featureDigests.Of(sheet, [&](SelectorFeatures& made) { ScanRules(sheet->rules, made, 0); }));
+  for (const CssStyleSheet* sheet : looked) MergeFeatures(f, FeatureDigestOf(sheet));
   {
     ShareFeatures share = incremental ? g_shareFeatures : ShareFeatures();
     share.nth = f.nth || ua.nth;
     share.language = f.language || ua.language;
     share.attributes = f.attributes;
     share.attributes.insert(ua.attributes.begin(), ua.attributes.end());
-    static SheetDigests<ShareFeatures> shareDigests;
-    for (const CssStyleSheet* sheet : looked) {
-      MergePlaceKeys(share, shareDigests.Of(sheet, [&](ShareFeatures& made) {
-        NotePositionKeysOfRules(sheet->rules, made, 0);
-        NoteStructureKeysOfRules(sheet->rules, made, 0);
-        NoteAboveKeysOfRules(sheet->rules, made, 0);
-      }));
-    }
+    for (const CssStyleSheet* sheet : looked) MergePlaceKeys(share, ShareDigestOf(sheet));
     if (!incremental) {
       for (const UserAgentRule& rule : UserAgentRules()) for (const ComplexSelector& selector : rule.selectors) NoteAboveKeys(selector, false, share);
       for (const UserAgentRule& rule : UserAgentRules()) NoteStructureKeys(rule.selectors, share);
@@ -5834,7 +5859,7 @@ void NotePseudoNames(const SelectorList& list, std::unordered_set<std::string>& 
 void NotePseudoNamesOfRules(const std::vector<CssRule*>& rules, std::unordered_set<std::string>& names, int depth) {
   if (depth > 40) return;
   for (const CssRule* rule : rules) {
-    if (rule->selectors) NotePseudoNames(*rule->selectors, names);
+    if (std::optional<SelectorList> scratch; rule->selectors) NotePseudoNames(rule->selectors.Peek(scratch), names);
     if (rule->scopeStart()) NotePseudoNames(*rule->scopeStart(), names);
     if (rule->scopeEnd()) NotePseudoNames(*rule->scopeEnd(), names);
     NotePseudoNamesOfRules(rule->rules, names, depth + 1);
@@ -5915,15 +5940,21 @@ void NotePseudoKeysOfRules(const std::vector<CssRule*>& rules, std::unordered_ma
   if (depth > 40) return;
   for (const CssRule* rule : rules) {
     if (rule->selectors) {
+      std::optional<SelectorList> scratch;
       bool declares = !rule->rules.empty() || !rule->style;  // (what is nested may give one)
       if (rule->style && rule->style.Pending()) declares = declares || (rule->style.PendingFlags() & DeclarationItems::kForPseudo);  // (kept as text: see PendingKind)
       else if (rule->style.IsRange()) {}  // (an empty block)
       else if (rule->style) for (const DeclarationEntry& entry : rule->style->items) if (entry.name == "content" || entry.name == "all" || !entry.pendingShorthand.empty()) { declares = true; break; }
-      NotePseudoKeys(*rule->selectors, out, declares);
+      NotePseudoKeys(rule->selectors.Peek(scratch), out, declares);
     }
     NotePseudoKeysOfRules(rule->rules, out, depth + 1);
     if (rule->importedSheet()) NotePseudoKeysOfRules(rule->importedSheet()->rules, out, depth + 1);
   }
+}
+
+const std::unordered_map<std::string, PseudoKeys>& PseudoKeysDigestOf(const CssStyleSheet* sheet) {
+  static SheetDigests<std::unordered_map<std::string, PseudoKeys>> digests;
+  return digests.Of(sheet, [&](std::unordered_map<std::string, PseudoKeys>& made) { NotePseudoKeysOfRules(sheet->rules, made, 0); });
 }
 
 // Whether a rule of the document's sheets or of the user agent's could be for a pseudo-element of that name, and for the element (a document with no shadow trees only).
@@ -5947,9 +5978,8 @@ bool PseudoMayHaveRulesFor(dom::Element* element, const std::string& pseudo, dom
   auto found = cache.find(tree);
   if (found == cache.end() || found->second.first != version) {
     std::unordered_map<std::string, PseudoKeys> keys;
-    static SheetDigests<std::unordered_map<std::string, PseudoKeys>> digests;
     for (CssStyleSheet* sheet : SheetsOfTree(tree, element->nodeDocument->context)) {
-      for (const auto& [name, of] : digests.Of(sheet, [&](std::unordered_map<std::string, PseudoKeys>& made) { NotePseudoKeysOfRules(sheet->rules, made, 0); })) {
+      for (const auto& [name, of] : PseudoKeysDigestOf(sheet)) {
         PseudoKeys& into = keys[name];
         into.keys.insert(of.keys.begin(), of.keys.end());
         into.matchers.insert(into.matchers.end(), of.matchers.begin(), of.matchers.end());
@@ -6930,6 +6960,97 @@ StyleBatch::~StyleBatch() {
 }
 
 // (For the memory report: what the older cascade keeps, which the engine leaves to it only for what is not in a document's tree and for ::first-line and ::first-letter.)
+namespace {
+
+// Whether a rule's selectors can sleep (see CssRule::RuleSelectors): nothing holds them but the rule, nothing is made of them (its compiled selectors, the compounds whose
+// state is asked for, the lists & stands for), and they can be parsed again from its prelude as they are.
+bool MaySleep(const CssRule& rule) {
+  if (rule.kind != RuleKind::Style || rule.isNested || !rule.preludeReach || !rule.rules.empty() || !rule.selectors || rule.selectors.Asleep()) return false;
+  uint32_t offset = 0;
+  uint16_t length = 0;
+  if (!rule.selectors.PreludeOf(offset, length)) return false;
+  if (rule.selectors.Shared().use_count() != 1 || (rule.quick_ && rule.quick_->compiled)) return false;
+  return !HasStateIn(*rule.selectors);
+}
+
+// False where the time ran out before the rules were all looked at (those that sleep already are passed over at once the next time).
+bool SleepList(const std::vector<CssRule*>& rules, int depth, size_t& slept, std::chrono::steady_clock::time_point until) {
+  if (depth > 12) return true;
+  size_t looked = 0;
+  for (CssRule* rule : rules) {
+    if ((++looked & 63) == 0 && std::chrono::steady_clock::now() > until) return false;
+    switch (rule->kind) {
+      case RuleKind::Style:
+        if (!MaySleep(*rule)) break;
+        if (static const bool check = std::getenv("SOLAR_SLEEP_CHECK") != nullptr; check) {
+          // (That they are parsed again as they are: what they serialize to is the same.)
+          const std::optional<SelectorList> again = rule->selectors.Reparse();
+          if (!again || SerializeSelectorList(*again) != SerializeSelectorList(*rule->selectors)) {
+            std::fprintf(stderr, "SLEEPCHECK differs: %s | %s\n", SerializeSelectorList(*rule->selectors).c_str(), again ? SerializeSelectorList(*again).c_str() : "(none)");
+            break;
+          }
+        }
+        if (SleepingSelectors* summary = style::RuleSet::Summarize(*rule->selectors)) {
+          rule->selectors.Sleep(summary);
+          ++slept;
+        }
+        break;
+      case RuleKind::Media: case RuleKind::Supports: case RuleKind::LayerBlock: case RuleKind::Container: case RuleKind::StartingStyle:
+        if (!SleepList(rule->rules, depth + 1, slept, until)) return false;
+        break;
+      default: break;
+    }
+  }
+  return true;
+}
+
+bool HasNamespaceRules(const CssStyleSheet* sheet) {
+  return std::any_of(sheet->rules.begin(), sheet->rules.end(), [](const CssRule* rule) { return rule->kind == RuleKind::Namespace || rule->kind == RuleKind::Import; });
+}
+
+// The rules of sheets that have not changed for a while sleep, those that no element has looked at (see CssRule::RuleSelectors). What is worked out of all of a sheet's rules is
+// worked out first, while they are awake.
+void MaybeSleepRules(const std::vector<CssStyleSheet*>& sheets) {
+  static const bool off = std::getenv("SOLAR_NO_SLEEPING_SELECTORS") != nullptr;
+  static const double quietSeconds = [] {
+    const char* value = std::getenv("SOLAR_SELECTORS_SLEEP_AFTER");
+    return value ? std::atof(value) : 3.0;
+  }();
+  if (off) return;
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point lastLook;
+  const Clock::time_point now = Clock::now();
+  if (now - lastLook < std::chrono::milliseconds(quietSeconds >= 1 ? 1000 : quietSeconds > 0 ? 250 : 0)) return;
+  lastLook = now;
+  struct Quiet {
+    uint64_t stamp = 0;
+    Clock::time_point since;
+    bool done = false;
+  };
+  static std::unordered_map<const CssStyleSheet*, Quiet> quiet;
+  if (quiet.size() > 4096) quiet.clear();
+  for (CssStyleSheet* sheet : sheets) {
+    Quiet& q = quiet[sheet];
+    if (q.stamp != sheet->rulesStamp) {
+      q = {sheet->rulesStamp, now, false};
+      continue;
+    }
+    if (q.done || std::chrono::duration<double>(now - q.since).count() < quietSeconds) continue;
+    if (HasNamespaceRules(sheet)) {
+      q.done = true;
+      continue;
+    }
+    // (A few milliseconds at a time: a sheet of tens of thousands of rules is put to sleep over a few looks, and no frame waits for all of it.)
+    static const bool timing = std::getenv("SOLAR_SLEEP_TIMING") != nullptr;
+    size_t slept = 0;
+    q.done = SleepList(sheet->rules, 0, slept, now + std::chrono::milliseconds(2));
+    if (timing) std::fprintf(stderr, "SLEEPTIME %zu rules slept in %.2f ms%s\n", slept, std::chrono::duration<double, std::milli>(Clock::now() - now).count(), q.done ? "" : " (more to come)");
+    if (!q.done) break;
+  }
+}
+
+}  // namespace
+
 void OldEngineCounts(size_t& elements, size_t& pseudoStyles, std::string& pseudoNames) {
   elements = Cache().size();
   pseudoStyles = 0;

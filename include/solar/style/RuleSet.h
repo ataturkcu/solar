@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,8 @@ struct MatchedRule {
 // element (@container, @scope) is asked when it is matched, as is whether the rules of @starting-style count.
 class RuleSet {
  public:
+  // What a rule set needs of a style rule's selectors, for them to sleep (see css::CssRule::RuleSelectors); null where they can not.
+  static css::SleepingSelectors* Summarize(const css::SelectorList& list);
   // `unlayered` is the rank of what is in no layer and `layerBase` is added to the ranks of the layers: a shadow tree's rules for its host are below those
   // around the host.
   RuleSet(const std::vector<css::CssStyleSheet*>& sheets, const css::MediaEnvironment& media, int unlayered = kUnlayered, int layerBase = 0);
@@ -181,6 +184,11 @@ class RuleSet {
   };
   Index index_[2];
   static bool PutByKey(Index& index, const css::CompoundSelector& compound, uint32_t at);
+  using KeyPlace = css::SleepingSelectors::Place;
+  static bool PlacesOf(const css::CompoundSelector& compound, std::vector<KeyPlace>& out);
+  static void Put(Index& index, const KeyPlace* places, size_t count, uint32_t at);
+  void AddSleeping(const css::CssRule& rule, const css::CssRule& selectors, const css::SleepingSelectors& sleeping, uint32_t number);
+  const std::unordered_set<const css::CssRule*>* featured_ = nullptr;  // (see AddSleeping)
   std::vector<uint32_t> bare_;  // into rules_: declarations straight in an @scope, which are for its root and have no selector
 };
 

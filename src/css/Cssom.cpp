@@ -285,6 +285,109 @@ const CssRule* CssRule::RuleStyle::Owner() const {
 }
 #pragma clang diagnostic pop
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+const CssRule* CssRule::RuleSelectors::Owner() const {
+  return reinterpret_cast<const CssRule*>(reinterpret_cast<const char*>(this) - offsetof(CssRule, selectors));
+}
+#pragma clang diagnostic pop
+
+namespace {
+size_t g_sleepingRules = 0;
+}
+
+size_t SleepingRules() { return g_sleepingRules; }
+
+SleepingSelectors* SleepingSelectors::Make(size_t count, size_t places) {
+  void* at = ::operator new(PlacesAt(count) + places * sizeof(Place));
+  auto* made = new (at) SleepingSelectors;
+  made->count = static_cast<uint16_t>(count);
+  made->places = static_cast<uint16_t>(places);
+  for (size_t i = 0; i < places; ++i) new (made->Places() + i) Place{};
+  return made;
+}
+
+void SleepingSelectors::Free(SleepingSelectors* summary) {
+  if (summary) ::operator delete(summary);  // (what it holds is plain: the names are the tree's)
+}
+
+void CssRule::RuleSelectors::DropSleeping() {
+  if (!Asleep()) return;
+  SleepingSelectors::Free(const_cast<SleepingSelectors*>(Sleeping()));
+  list_ = nullptr;
+  --g_sleepingRules;
+}
+
+bool CssRule::RuleSelectors::PreludeOf(uint32_t& offset, uint16_t& length) const {
+  const CssRule* rule = Owner();
+  const CssStyleSheet* sheet = rule->parentSheet;
+  if (!sheet || !sheet->source) return false;
+  const std::string& source = *sheet->source;
+  if (const SleepingSelectors* sleeping = Sleeping()) {
+    offset = sleeping->preludeOffset;
+    length = sleeping->preludeLength;
+  } else {
+    if (!rule->preludeReach || !rule->style) return false;
+    const std::string_view block = rule->style.PendingText();
+    if (block.data() < source.data() || block.data() > source.data() + source.size()) return false;
+    const auto start = static_cast<size_t>(block.data() - source.data());
+    if (start < rule->preludeReach || start > UINT32_MAX || source[start - 1] != '{') return false;
+    offset = static_cast<uint32_t>(start - rule->preludeReach);
+    length = static_cast<uint16_t>(rule->preludeReach - 1);
+  }
+  return size_t{offset} + length <= source.size();
+}
+
+std::optional<SelectorList> CssRule::RuleSelectors::Reparse() const {
+  uint32_t offset = 0;
+  uint16_t length = 0;
+  if (!PreludeOf(offset, length)) return std::nullopt;
+  const CssStyleSheet* sheet = Owner()->parentSheet;
+  std::vector<Token> tokens = Tokenize(std::string_view(*sheet->source).substr(offset, length));
+  // (As the rule's prelude was given to the parser: without the white space at either end, and the end of the text last.)
+  size_t begin = 0;
+  while (begin < tokens.size() && tokens[begin].type == Token::Type::Whitespace) ++begin;
+  size_t end = tokens.size() && tokens.back().type == Token::Type::EndOfFile ? tokens.size() - 1 : tokens.size();
+  while (end > begin && tokens[end - 1].type == Token::Type::Whitespace) --end;
+  std::vector<Token> trimmed(std::make_move_iterator(tokens.begin() + static_cast<std::ptrdiff_t>(begin)), std::make_move_iterator(tokens.begin() + static_cast<std::ptrdiff_t>(end)));
+  Token eof;
+  eof.type = Token::Type::EndOfFile;
+  trimmed.push_back(std::move(eof));
+  std::optional<SelectorList> list = ParseSelectorListForRule(std::move(trimmed));
+  if (!list || !ResolveNamespaces(*list, sheet)) return std::nullopt;
+  return list;
+}
+
+const SelectorList& CssRule::RuleSelectors::Peek(std::optional<SelectorList>& scratch) const {
+  if (!Asleep()) return *list_;
+  scratch = Reparse();
+  if (!scratch) scratch.emplace();
+  return *scratch;
+}
+
+void CssRule::RuleSelectors::Sleep(SleepingSelectors* summary) {
+  if (!PreludeOf(summary->preludeOffset, summary->preludeLength)) {
+    SleepingSelectors::Free(summary);
+    return;
+  }
+  list_ = std::shared_ptr<SelectorList>(std::shared_ptr<SelectorList>(), reinterpret_cast<SelectorList*>(reinterpret_cast<uintptr_t>(summary) | 1));
+  ++g_sleepingRules;
+}
+
+void CssRule::RuleSelectors::Wake() const {
+  std::optional<SelectorList> list = Reparse();
+  if (!list) {
+    // (Never so: a rule sleeps only where its prelude is parsed again as it was. Nothing is matched by it.)
+    static bool told = false;
+    if (!told) std::fprintf(stderr, "solar: a style rule's selectors could not be parsed again\n");
+    told = true;
+    list.emplace();
+  }
+  SleepingSelectors::Free(const_cast<SleepingSelectors*>(Sleeping()));
+  --g_sleepingRules;
+  list_ = std::make_shared<SelectorList>(std::move(*list));
+}
+
 CssDeclarations* CssRule::RuleStyle::Get() const {
   if (!(bits_ & 1)) return reinterpret_cast<CssDeclarations*>(bits_);
   CssRule* rule = const_cast<CssRule*>(Owner());
@@ -1291,7 +1394,7 @@ void AddChild(CssRule* parent, CssRule* child) {
 // The selectors of the style rule that & stands for in the rules inside `parent`: the nearest style rule going outwards.
 std::shared_ptr<SelectorList> NestingParentOf(const CssRule* parent) {
   for (const CssRule* rule = parent; rule; rule = rule->parentRule) {
-    if (rule->kind == RuleKind::Style) return rule->selectors;
+    if (rule->kind == RuleKind::Style) return rule->selectors.Shared();
   }
   return nullptr;
 }
@@ -1498,12 +1601,19 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
     // A style rule.
     std::vector<Token> prelude = TrimmedTokens(syntax.prelude);
     const CssRule* nesting = NestingRuleOf(parent);
-    const std::shared_ptr<SelectorList> nestingParent = nesting && nesting->kind == RuleKind::Style ? nesting->selectors : nullptr;
+    const std::shared_ptr<SelectorList> nestingParent = nesting && nesting->kind == RuleKind::Style ? nesting->selectors.Shared() : nullptr;
     std::optional<SelectorList> selectors = nesting ? ParseNestedSelectorList(std::move(prelude), nestingParent, nesting->kind == RuleKind::Scope) : ParseSelectorListForRule(std::move(prelude));
     if (!selectors || !ResolveNamespaces(*selectors, sheet)) return nullptr;
     rule = NewRule(ctx, RuleKind::Style);
     rule->selectors = std::make_shared<SelectorList>(std::move(*selectors));
     if (rule->extras_) rule->extras_->selectorText = RareString();
+    // (Where its selectors can be parsed again from, before its block's text: see CssRule::RuleSelectors.)
+    if (!nesting && syntax.raw && !syntax.rawPrelude.empty() && sheet && sheet->source) {
+      const std::string& source = *sheet->source;
+      const char* at = syntax.rawPrelude.data();
+      const char* block = syntax.rawBlock.data();
+      if (at >= source.data() && block > at && block <= source.data() + source.size() && block - at < 65536 && block[-1] == '{') rule->preludeReach = static_cast<uint16_t>(block - at);
+    }
     rule->parentRule = parent;
     rule->parentSheet = sheet;
     rule->isNested = parent != nullptr;
@@ -1680,7 +1790,7 @@ CssRule* BuildRule(Context& ctx, const Rule& syntax, CssStyleSheet* sheet, CssRu
       while (i < prelude.size() && prelude[i].IsWhitespace()) ++i;
     };
     const CssRule* nesting = NestingRuleOf(parent);
-    const std::shared_ptr<SelectorList> nestingParent = nesting && nesting->kind == RuleKind::Style ? nesting->selectors : nullptr;
+    const std::shared_ptr<SelectorList> nestingParent = nesting && nesting->kind == RuleKind::Style ? nesting->selectors.Shared() : nullptr;
     std::shared_ptr<SelectorList> start, end;
     std::string text = "@scope";
     skipSpace();
@@ -1887,7 +1997,9 @@ std::string InsertRule(Context& ctx, CssStyleSheet* sheet, CssRule* parent, std:
 
 namespace {
 void ForgetSheet(CssRule* rule) {
+  if (rule->selectors.Asleep()) rule->selectors.Wake();  // (selectors that sleep are parsed again while the rule has the sheet)
   if (rule->style) rule->style->items.MakeNow();  // (a range of the sheet's text: made and read while the rule still has the sheet)
+  rule->preludeReach = 0;
   rule->parentSheet = nullptr;
   for (CssRule* child : rule->rules) ForgetSheet(child);
   if (rule->importedSheet()) rule->importedSheet()->parentSheet = nullptr;

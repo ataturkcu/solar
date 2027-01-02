@@ -41,7 +41,7 @@ class Stream {
     data_ = own_.data();
     size_ = own_.size();
   }
-  explicit Stream(TokenReader& reader) : reader_(&reader), current_(reader.Next()) {}
+  explicit Stream(TokenReader& reader) : reader_(&reader), currentAt_(reader.Position()), current_(reader.Next()) {}
 
   const Token& Peek() const {
     if (reader_) return current_;
@@ -50,6 +50,7 @@ class Stream {
   const Token& Next() {
     if (reader_) {
       previous_ = std::move(current_);
+      currentAt_ = reader_->Position();
       current_ = reader_->Next();
       return previous_;
     }
@@ -60,14 +61,18 @@ class Stream {
   void AllowRawBlocks() { allowRaw_ = reader_ != nullptr; }
   bool TakeRawRuleList(std::string_view& out) {
     if (!allowRaw_ || current_.type != T::LeftBrace || !reader_->TakeBalancedBlock(out)) return false;
+    currentAt_ = reader_->Position();
     current_ = reader_->Next();
     return true;
   }
   bool TakeRawBlock(std::string_view& out) {
     if (!allowRaw_ || current_.type != T::LeftBrace || !reader_->TakeSimpleBlock(out)) return false;
+    currentAt_ = reader_->Position();
     current_ = reader_->Next();
     return true;
   }
+  // Where in the text the next token starts, over a reader that reads the text as it is (see TokenReader::Position); null otherwise.
+  const char* At() const { return reader_ ? currentAt_ : nullptr; }
   size_t Mark() const { return pos_; }
   void Reset(size_t mark) { pos_ = mark; }
   void SkipWhitespace() {
@@ -110,6 +115,7 @@ class Stream {
   size_t size_ = 0;
   size_t pos_ = 0;
   TokenReader* reader_ = nullptr;
+  const char* currentAt_ = nullptr;  // (where current_ starts: see At)
   bool allowRaw_ = false;
   Token current_, previous_;
   Token eof_;
@@ -317,6 +323,7 @@ bool ConsumeAtRule(Stream& in, bool nested, Rule& out) {
 
 bool ConsumeQualifiedRule(Stream& in, bool nested, T stop, Rule& out) {
   Rule rule;
+  const char* begin = in.At();
   for (;;) {
     const T type = in.Peek().type;
     if (type == T::EndOfFile || (stop != T::EndOfFile && type == stop)) return false;
@@ -331,6 +338,7 @@ bool ConsumeQualifiedRule(Stream& in, bool nested, T stop, Rule& out) {
         else ConsumeSimpleBlock(in);
         return false;
       }
+      if (const char* end = in.At(); begin && end >= begin) rule.rawPrelude = std::string_view(begin, static_cast<size_t>(end - begin));
       if (!nested && in.TakeRawBlock(rule.rawBlock)) rule.raw = true;
       else rule.block = ConsumeBlockBody(in);
       rule.hasBlock = true;

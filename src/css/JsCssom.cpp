@@ -556,7 +556,7 @@ Value StyleRuleSetSelectorText(Context& ctx, Value t, qe::Args args, Value) {
   bool inScope = false, nested = false;
   for (const CssRule* up = self->parentRule; up; up = up->parentRule) {
     if (up->kind == RuleKind::Style) {
-      nesting = up->selectors;
+      nesting = up->selectors.Shared();
       nested = true;
       break;
     }

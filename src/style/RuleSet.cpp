@@ -105,11 +105,19 @@ RuleSet::Update RuleSet::Refresh(const std::vector<css::CssStyleSheet*>& sheets,
   // (A rule is kept whole or not at all.)
   const uint32_t keep = std::min(same < was.size() ? signedBy_[same] : static_cast<uint32_t>(rules_.size()), same < is.size() ? now.signedBy_[same] : static_cast<uint32_t>(now.rules_.size()));
   if (!own || matching_ || !keep) return Update::Other;
+  // (The rules the set has had: what a change can change is in its features already, and rules that sleep are not parsed again for it. See AddSleeping.)
+  std::unordered_set<const css::CssRule*> featured;
+  if (css::SleepingRules()) {
+    featured.reserve(rules_.size());
+    for (const Rule& had : rules_) featured.insert(had.rule);
+  }
   Truncate(keep);
   static uint64_t changed = 0;
   serial_ = (1ull << 63) + ++changed;
   keep_ = keep;
+  featured_ = &featured;
   Read(sheets, media);
+  featured_ = nullptr;
   keep_ = 0;
   return Update::Changed;
 }
@@ -322,7 +330,7 @@ void RuleSet::Sign(const Rule& rule, const css::CssRule& selectors, uint32_t key
   uint64_t id = 14695981039346656037ull;
   const auto mix = [&](uint64_t value) { id = (id ^ value) * 1099511628211ull; };
   mix(rule.rule->serial);
-  mix(reinterpret_cast<uintptr_t>(selectors.selectors.get()));
+  mix(reinterpret_cast<uintptr_t>(&selectors));  // (not the list: it is another when the selectors wake)
   // (Its own, or those of a rule its & stands for.)
   for (const css::CssRule* up = rule.rule; up; up = up->parentRule) mix(up->selectorsChanged());
   mix(rule.rule->style.Generation());
@@ -352,11 +360,16 @@ const CompiledSelector& RuleSet::CompiledOf(const Selector& selector) const {
 }
 
 void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const Place& place) {
-  // (One with nothing to match is not among the rules: each of those has an entry in the signature.)
-  if (std::all_of(selectors.selectors->begin(), selectors.selectors->end(), [](const css::ComplexSelector& s) { return s.compounds.empty(); })) return;
+  // (One with nothing to match is not among the rules: each of those has an entry in the signature. Selectors that sleep have something.)
+  const css::SleepingSelectors* sleeping = selectors.selectors.Sleeping();
+  if (!sleeping && std::all_of(selectors.selectors->begin(), selectors.selectors->end(), [](const css::ComplexSelector& s) { return s.compounds.empty(); })) return;
   if (Kept(place)) return;
   const auto number = static_cast<uint32_t>(rules_.size());
   rules_.push_back({&rule, place.container, place.scope, place.layer, place.starting});
+  if (sleeping) {
+    AddSleeping(rule, selectors, *sleeping, number);
+    return;
+  }
   for (const css::ComplexSelector& selector : *selectors.selectors) {
     if (selector.compounds.empty()) continue;
     if (signingOnly_) {
@@ -397,9 +410,65 @@ void RuleSet::Add(const css::CssRule& rule, const css::CssRule& selectors, const
   }
 }
 
+// A rule whose selectors sleep: what it needs of them is in `sleeping`. What a change to an element can change (the features) is read off the selectors themselves: they are
+// parsed again, and left asleep, where this set has not had the rule before.
+void RuleSet::AddSleeping(const css::CssRule& rule, const css::CssRule& selectors, const css::SleepingSelectors& sleeping, uint32_t number) {
+  std::optional<css::SelectorList> scratch;
+  const css::SelectorList* parsed = nullptr;
+  const bool featured = featured_ && featured_->count(&selectors) != 0;
+  for (uint32_t i = 0; i < sleeping.count; ++i) {
+    const css::SleepingSelectors::One& one = sleeping.Ones()[i];
+    if (signingOnly_) {
+      Sign(rules_.back(), selectors, 0);
+      continue;
+    }
+    if (!featured) {
+      static const bool counting = std::getenv("SOLAR_SLEEP_TIMING") != nullptr;
+      static size_t peeks = 0;
+      if (counting && !parsed && ++peeks % 1000 == 0) std::fprintf(stderr, "SLEEPPEEK %zu rules parsed again for a set's features\n", peeks);
+      if (!parsed) parsed = &selectors.selectors.Peek(scratch);
+      if (i < parsed->size()) features_.Add((*parsed)[i]);
+    }
+    Sign(rules_.back(), selectors, one.signKey);
+    const auto at = static_cast<uint32_t>(selectors_.size());
+    selectors_.push_back({number, i, &selectors, nullptr, one.specificity});
+    Index& index = index_[one.pseudo];
+    if (one.pseudo && rule.style) {
+      if (rule.style.Pending()) selectors_.back().content = rule.style.PendingFlags() & css::DeclarationItems::kContent;
+      else if (rule.style.IsRange()) selectors_.back().content = false;
+      else selectors_.back().content = std::any_of(rule.style->items.begin(), rule.style->items.end(), [](const css::DeclarationEntry& e) { return e.name == "content" || e.name == "all"; });
+      if (selectors_.back().content) ++contentSelectors_;
+    }
+    if (one.keyed) Put(index, sleeping.Places() + one.begin, one.count, at);
+    else index.any.push_back(at);
+  }
+}
+
 // (By the rightmost compound: an id before a class before a name, as the rarer it is the fewer elements look at the selector. False where nothing in it is asked of
 // every element the selector can be for.)
 bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint32_t at) {
+  std::vector<KeyPlace> places;
+  if (!PlacesOf(compound, places)) return false;
+  Put(index, places.data(), places.size(), at);
+  return true;
+}
+
+void RuleSet::Put(Index& index, const KeyPlace* places, size_t count, uint32_t at) {
+  using L = css::SleepingSelectors::List;
+  for (size_t i = 0; i < count; ++i) {
+    const KeyPlace& place = places[i];
+    switch (place.list) {
+      case L::Id: index.byId[place.key.str()].push_back(at); break;
+      case L::Class: index.byClass[place.key.str()].push_back(at); break;
+      case L::Name: index.byName[place.key.str()].push_back(at); break;
+      case L::Attribute: index.byAttribute[place.key.str()].push_back(at); break;
+      case L::Root: index.root.push_back(at); break;
+    }
+  }
+}
+
+bool RuleSet::PlacesOf(const css::CompoundSelector& compound, std::vector<KeyPlace>& out) {
+  using L = css::SleepingSelectors::List;
   const SimpleSelector* id = nullptr;
   const SimpleSelector* klass = nullptr;
   const SimpleSelector* name = nullptr;
@@ -415,37 +484,68 @@ bool RuleSet::PutByKey(Index& index, const css::CompoundSelector& compound, uint
     else if ((simple.kind == SimpleSelector::Kind::Is || simple.kind == SimpleSelector::Kind::Where) && simple.R().list && !simple.R().list->empty()) choice = &simple;
   }
   // (An HTML element has its name and its attributes' names in lower case, another as it was written.)
-  const auto both = [&](std::unordered_map<std::string_view, std::vector<uint32_t>>& map, const dom::Name& written) {
+  const auto both = [&](L list, const dom::Name& written) {
     std::string lowered = written.str();
     for (char& c : lowered) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
     }
-    map[dom::Name(lowered).str()].push_back(at);
-    if (lowered != written.str()) map[written.str()].push_back(at);
+    out.push_back({dom::Name(lowered), list});
+    if (lowered != written.str()) out.push_back({written, list});
   };
-  if (id) index.byId[id->name.str()].push_back(at);
-  else if (klass) index.byClass[klass->name.str()].push_back(at);
-  else if (root) index.root.push_back(at);
-  else if (name) both(index.byName, name->name);
-  else if (attribute) both(index.byAttribute, attribute->name);
+  if (id) out.push_back({id->name, L::Id});
+  else if (klass) out.push_back({klass->name, L::Class});
+  else if (root) out.push_back({dom::Name(), L::Root});
+  else if (name) both(L::Name, name->name);
+  else if (attribute) both(L::Attribute, attribute->name);
   else if (choice) {
-    // (One of these: the selector is looked at by whatever any of them asks for, if each asks for something.)
-    Index tried;
+    // (One of these: the selector is looked at by whatever any of them asks for, if each asks for something; once for each.)
+    std::vector<KeyPlace> all, tried;
+    bool anyRoot = false;
     for (const css::ComplexSelector& each : *choice->R().list) {
-      if (each.compounds.empty() || !PutByKey(tried, each.compounds.back(), at)) return false;
+      tried.clear();
+      if (each.compounds.empty() || !PlacesOf(each.compounds.back(), tried)) return false;
+      for (const KeyPlace& place : tried) {
+        if (place.list == L::Root) anyRoot = true;
+        else if (std::none_of(all.begin(), all.end(), [&](const KeyPlace& p) { return p.list == place.list && p.key == place.key; })) all.push_back(place);
+      }
     }
-    const auto take = [](std::unordered_map<std::string_view, std::vector<uint32_t>>& into, const std::unordered_map<std::string_view, std::vector<uint32_t>>& from) {
-      for (const auto& [key, list] : from) into[key].push_back(list.front());
-    };
-    take(index.byId, tried.byId);
-    take(index.byClass, tried.byClass);
-    take(index.byName, tried.byName);
-    take(index.byAttribute, tried.byAttribute);
-    if (!tried.root.empty()) index.root.push_back(at);
+    out.insert(out.end(), all.begin(), all.end());
+    if (anyRoot) out.push_back({dom::Name(), L::Root});
   } else {
     return false;
   }
   return true;
+}
+
+css::SleepingSelectors* RuleSet::Summarize(const css::SelectorList& list) {
+  if (list.empty() || list.size() > 255) return nullptr;
+  std::vector<std::vector<KeyPlace>> places(list.size());
+  size_t total = 0;
+  for (size_t i = 0; i < list.size(); ++i) {
+    const css::ComplexSelector& selector = list[i];
+    if (selector.compounds.empty()) return nullptr;
+    const std::vector<SimpleSelector>& last = selector.compounds.back().simples;
+    if (!last.empty() && last.back().kind == SimpleSelector::Kind::PseudoElement && (last.back().name == "slotted" || last.back().name == "part")) return nullptr;
+    if (!PlacesOf(selector.compounds.back(), places[i])) places[i].clear();
+    total += places[i].size();
+  }
+  if (total > 255) return nullptr;
+  css::SleepingSelectors* summary = css::SleepingSelectors::Make(list.size(), total);
+  size_t at = 0;
+  for (size_t i = 0; i < list.size(); ++i) {
+    const css::ComplexSelector& selector = list[i];
+    css::SleepingSelectors::One& one = summary->Ones()[i];
+    one.specificity = css::SpecificityOf(selector);
+    one.signKey = Invalidation::KeyOf(selector.compounds.back());
+    one.pseudo = false;
+    for (const SimpleSelector& simple : selector.compounds.back().simples) one.pseudo = one.pseudo || simple.kind == SimpleSelector::Kind::PseudoElement;
+    std::vector<KeyPlace> mine;
+    one.keyed = PlacesOf(selector.compounds.back(), mine);
+    one.begin = static_cast<uint8_t>(at);
+    one.count = static_cast<uint8_t>(one.keyed ? mine.size() : 0);
+    if (one.keyed) for (const KeyPlace& place : mine) summary->Places()[at++] = place;
+  }
+  return summary;
 }
 
 // Whether the element is the one :root is.

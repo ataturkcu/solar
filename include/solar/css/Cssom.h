@@ -272,7 +272,54 @@ struct CssRule : Quanta::DOMObject {
   };
   RuleStyle style;
   // Style rule: its selector list, parsed (its text is made from it when it is asked for: SelectorTextOf). A page rule's selector text is among the extras.
-  std::shared_ptr<SelectorList> selectors;
+  // They can sleep: a rule of a sheet's text that no element has looked at for a while keeps what the rule sets need of it (SleepingSelectors) and not the selectors, which
+  // are parsed again from the text (the prelude) when anything asks for them. Of a big page's tens of thousands of rules most are never looked at: the selectors were three
+  // hundred and fifty bytes of each (see css::SleepRules).
+  class RuleSelectors {
+   public:
+    RuleSelectors() = default;
+    RuleSelectors(const RuleSelectors&) = delete;
+    RuleSelectors& operator=(const RuleSelectors&) = delete;
+    ~RuleSelectors() { DropSleeping(); }
+    RuleSelectors& operator=(std::shared_ptr<SelectorList> list) {
+      DropSleeping();
+      list_ = std::move(list);
+      return *this;
+    }
+    explicit operator bool() const { return list_.get() != nullptr; }
+    // (These wake them.)
+    SelectorList& operator*() const { return *get(); }
+    SelectorList* operator->() const { return get(); }
+    SelectorList* get() const {
+      if (Asleep()) Wake();
+      return list_.get();
+    }
+    const std::shared_ptr<SelectorList>& Shared() const {
+      if (Asleep()) Wake();
+      return list_;
+    }
+    bool Asleep() const { return (reinterpret_cast<uintptr_t>(list_.get()) & 1) != 0; }
+    const SleepingSelectors* Sleeping() const {
+      return Asleep() ? reinterpret_cast<const SleepingSelectors*>(reinterpret_cast<uintptr_t>(list_.get()) & ~uintptr_t{1}) : nullptr;
+    }
+    // How many there are, without waking them.
+    size_t Count() const { return Asleep() ? Sleeping()->count : list_ ? list_->size() : 0; }
+    // They as they are, or parsed again into `scratch` and left asleep (for a look at all of a sheet's rules).
+    const SelectorList& Peek(std::optional<SelectorList>& scratch) const;
+    // Only while they are awake, held by nothing else, and the rule has its prelude.
+    void Sleep(SleepingSelectors* summary);
+    void Wake() const;
+    // They as they were parsed from the text: null where they can not be.
+    std::optional<SelectorList> Reparse() const;
+    // Where the prelude is in the sheet's text (without the {): while they sleep, as they keep it; while they are awake, from where the block's text is.
+    bool PreludeOf(uint32_t& offset, uint16_t& length) const;
+
+   private:
+    const CssRule* Owner() const;
+    void DropSleeping();
+    mutable std::shared_ptr<SelectorList> list_;
+  };
+  RuleSelectors selectors;
   // What a style rule needs of an element at the least, one key (an id, a class or a type) for each of its selectors: worked out when it is first looked at, and kept
   // beside the rule (seventy-three bytes in every rule of a page that has tens of thousands, whether or not anything has looked).
   struct Quick {
@@ -383,6 +430,9 @@ struct CssRule : Quanta::DOMObject {
   // Scope rule: <scope-start> and <scope-end> (none: absent).
   RuleKind kind = RuleKind::Style;  // (beside the other small ones: a page has tens of thousands of rules)
   bool isNested = false;  // a style rule inside another
+  // How far before its block's text (after the {) in its sheet's text its prelude starts, where it was parsed from there and can be parsed from it again (0: it can not): what
+  // its selectors are made from again when they wake (see RuleSelectors). (Two bytes: the rule is a cell of 128 bytes.)
+  uint16_t preludeReach = 0;
   // How many times script has given a style rule other selectors.
   uint32_t selectorsChanged() const { return extras_ ? extras_->selectorsChanged : 0; }
   // No other rule has had it: what is kept of a rule is not taken for one that came to the same address.
@@ -511,6 +561,8 @@ bool NormalizePropertyName(std::string& name);
 // Checks the namespaces a selector list names against the sheet's @namespace rules (and drops the any-namespace prefix when no
 // default is declared); false if a prefix is not declared.
 bool ResolveNamespaces(SelectorList& list, const CssStyleSheet* sheet);
+// How many style rules have their selectors asleep (see CssRule::RuleSelectors).
+size_t SleepingRules();
 
 // ---- Loading ----
 
